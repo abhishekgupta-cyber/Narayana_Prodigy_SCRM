@@ -1,0 +1,13 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.aistudio/
+.agents/
+data/
+public/assets/aistudio/*
+!public/assets/aistudio/logo__1__d191d9b5.png
