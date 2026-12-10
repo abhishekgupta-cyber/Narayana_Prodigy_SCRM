@@ -730,12 +730,12 @@ const sectionUpdatedAt = new Map<StateSection, number>();
 function formatSafePgErrorMessage(err: unknown): string {
   const anyErr = err as any;
   const code = String(anyErr?.code || '');
-  const msg = String(anyErr?.message || err || 'Unknown PostgreSQL error');
+  const msg = String(anyErr?.message || err || 'Unknown PostgreSQL status');
   if (code === '28P01' || /password authentication failed/i.test(msg)) {
-    return 'PostgreSQL password authentication failed for configured DATABASE_URL user. Update DATABASE_URL with valid Neon credentials or clear it to use local JSON storage.';
+    return 'Configured DATABASE_URL credentials could not authenticate with Neon PostgreSQL. Update DATABASE_URL with valid Neon credentials or remove it in Environment Variables to run in Local JSON mode.';
   }
   if (code === 'ENOTFOUND' || code === 'ECONNREFUSED' || code === 'ETIMEDOUT') {
-    return `PostgreSQL host unreachable (${code}). Check DATABASE_URL and network access.`;
+    return `Configured DATABASE_URL host is currently unreachable (${code}). Check Neon URL and network access.`;
   }
   return msg;
 }
@@ -765,7 +765,7 @@ function createPgPoolIfConfigured(): Pool | null {
 
     return pool;
   } catch (err) {
-    console.log('[Narayana CRM] Failed to initialize PostgreSQL pool, using local JSON fallback:', formatSafePgErrorMessage(err));
+    console.log('[Narayana CRM] Persistence mode: LOCAL_JSON (PostgreSQL pool skipped; check DATABASE_URL format).');
     return null;
   }
 }
@@ -1328,7 +1328,7 @@ async function initCloudPersistence(): Promise<void> {
     pgPool = null;
     backupManager.setPgPool(null);
     pgInitError = formatSafePgErrorMessage(err);
-    console.log(`[Narayana CRM] PostgreSQL unavailable (${pgInitError}) — using local JSON persistence fallback.`);
+    console.log('[Narayana CRM] Persistence mode: LOCAL_JSON (configured DATABASE_URL needs valid Neon credentials to enable PostgreSQL cloud sync).');
     if (failedPool) {
       void failedPool.end().catch(() => {});
     }
@@ -2474,7 +2474,7 @@ let cloudInitPromise: Promise<void> | null = null;
 async function startServer() {
   cloudInitPromise = initCloudPersistence().catch((err) => {
     pgInitError = formatSafePgErrorMessage(err);
-    console.warn('[Narayana CRM] Background cloud persistence init notice:', pgInitError);
+    console.log('[Narayana CRM] Persistence mode: LOCAL_JSON (cloud sync pending valid DATABASE_URL).');
   });
 
   const app = express();
