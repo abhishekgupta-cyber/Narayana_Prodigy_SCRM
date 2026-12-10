@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: narayana-prodigy-crm
+    name: narayana-prodigy-scrm
     runtime: node
     plan: free
     region: singapore
