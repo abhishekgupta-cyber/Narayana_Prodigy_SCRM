@@ -1396,7 +1396,7 @@ export const StudentDirectoryView: React.FC<StudentDirectoryViewProps> = ({
 
       {/* Add Student Modal (Spatial UI 3D Popup — Active Batches Only + Auto-Recovery) */}
       {showAddModal && (
-        <SpatialModal onClose={() => !savingAddStudent && setShowAddModal(false)} maxWidthClass="max-w-lg">
+        <SpatialModal onClose={() => !savingAddStudent && setShowAddModal(false)} maxWidthClass="max-w-lg" zIndexClass="z-[60]">
           <div className="overflow-hidden text-white">
             <div className="px-5 py-4 border-b border-white/15 flex items-center justify-between">
               <div>
@@ -1540,6 +1540,7 @@ export const StudentDirectoryView: React.FC<StudentDirectoryViewProps> = ({
         isOpen={Boolean(changeBatchTarget)}
         onClose={() => !savingBatchChange && setChangeBatchTarget(null)}
         maxWidthClass="max-w-md"
+        zIndexClass="z-[60]"
         subtitle={
           changeBatchTarget
             ? `Admission #${changeBatchTarget.admissionNo} · ${changeBatchTarget.studentName}`
@@ -1638,6 +1639,7 @@ export const StudentDirectoryView: React.FC<StudentDirectoryViewProps> = ({
         isOpen={uncertainCandidates.length > 0}
         onClose={() => setUncertainCandidates([])}
         maxWidthClass="max-w-2xl"
+        zIndexClass="z-[60]"
         subtitle="Deleted-Student Auto-Recovery · Admin Confirmation Required"
         title="Possible Prior Backup Match Found"
       >

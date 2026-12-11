@@ -370,12 +370,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     refreshAll();
   };
 
-  // Rollback Upload Batch (Section 7.6)
+  // Rollback Upload Batch (Section 7.6 — supports all 5 upload types)
   const handleRollbackBatch = (batchId: string) => {
     try {
       const res = crmDb.rollbackUploadBatch(batchId, currentUser);
       setConfirmRollbackBatchId(null);
-      showAdminNotice(`Rollback complete. Reversed ${res.rolledBackCount} rows. Retained ${res.retainedCount} rows with call history.`);
+      showAdminNotice(
+        `Rollback complete. Removed ${res.rolledBackCount} record(s). Retained ${res.retainedCount} record(s) with call history.`
+      );
       refreshAll();
     } catch (err: any) {
       setConfirmRollbackBatchId(null);
@@ -401,6 +403,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
     try {
       const activeSessionIdVal = crmDb.getActiveSession().id;
+      const batchId = crmDb.createUploadBatchId();
+
       if (type === 'ADMISSIONS') {
         const res = await parseMasterAdmissions(file, crmDb.getAllStudents(), crmDb.getUsers());
         setUploadPreviewModal({
@@ -411,8 +415,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           errorCount: res.errorCount,
           errors: res.errors,
           onConfirm: async () => {
-            const { recovery } = await crmDb.registerAdmissionsBatchAsync(res.records, file.name);
+            const { recovery } = await crmDb.registerAdmissionsBatchAsync(
+              res.records,
+              file.name,
+              batchId
+            );
             crmDb.recordUploadBatch({
+              id: batchId,
               type: 'ADMISSION',
               session_id: activeSessionIdVal,
               file_name: file.name,
@@ -446,8 +455,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           errorCount: res.errorCount,
           errors: res.errors,
           onConfirm: () => {
-            crmDb.addExamResults(res.records);
+            crmDb.addExamResults(res.records, batchId, file.name);
             crmDb.recordUploadBatch({
+              id: batchId,
               type: 'EXAM',
               session_id: activeSessionIdVal,
               file_name: file.name,
@@ -474,8 +484,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           errorCount: res.errorCount,
           errors: res.errors,
           onConfirm: () => {
-            crmDb.addAttendanceRecords(res.records);
+            crmDb.addAttendanceRecords(res.records, batchId, file.name);
             crmDb.recordUploadBatch({
+              id: batchId,
               type: 'ATTENDANCE',
               session_id: activeSessionIdVal,
               file_name: file.name,
@@ -502,8 +513,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           errorCount: res.errorCount,
           errors: res.errors,
           onConfirm: () => {
-            crmDb.addExternalLeadsBatch(res.records);
+            crmDb.addExternalLeadsBatch(res.records, batchId, file.name);
             crmDb.recordUploadBatch({
+              id: batchId,
               type: 'LEADS',
               session_id: activeSessionIdVal,
               file_name: file.name,
@@ -530,8 +542,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           errorCount: res.errorCount,
           errors: res.errors,
           onConfirm: () => {
-            crmDb.addExternalLeadsBatch(res.records);
+            crmDb.addExternalLeadsBatch(res.records, batchId, file.name);
             crmDb.recordUploadBatch({
+              id: batchId,
               type: 'INTERNAL_DATA',
               session_id: activeSessionIdVal,
               file_name: file.name,

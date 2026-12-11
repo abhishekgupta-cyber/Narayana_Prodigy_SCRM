@@ -1077,6 +1077,13 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
               </div>
             </div>
 
+            {banner?.type === 'error' && (
+              <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>{banner.text}</span>
+              </div>
+            )}
+
             {/* Filtered Student Table */}
             <div className="np-table-solid border border-slate-200 rounded-xl overflow-x-auto max-h-72 overflow-y-auto">
               <table className="w-full text-left border-collapse text-xs">
@@ -1378,6 +1385,13 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
                 Generate Allocation Preview →
               </button>
             </div>
+
+            {banner?.type === 'error' && (
+              <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>{banner.text}</span>
+              </div>
+            )}
           </div>
 
           {/* Step 4 · Review allocation before assigning */}
@@ -1674,7 +1688,7 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
                 Upload Batch History &amp; Rollback Console
               </h3>
               <p className="text-xs text-slate-500">
-                Audited ingestion batches. Rollback cleanly reverses inserts while preserving call history.
+                Audited ingestion batches (Admissions, Exams, Attendance, External Leads &amp; Internal Data). Rollback safely deletes only that file&apos;s data while preserving existing remarks &amp; call history.
               </p>
             </div>
             <div className="np-table-solid overflow-x-auto">
@@ -1711,6 +1725,8 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
                             className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                               b.status === 'SUCCESS'
                                 ? 'bg-emerald-100 text-emerald-800'
+                                : b.status === 'ROLLED_BACK'
+                                ? 'bg-rose-100 text-rose-800'
                                 : 'bg-amber-100 text-amber-800'
                             }`}
                           >
@@ -1719,33 +1735,36 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
                         </td>
                         <td className="py-3 px-4 font-mono font-bold">{b.total_rows}</td>
                         <td className="py-3 px-4 text-right">
-                          {b.status !== 'ROLLED_BACK' &&
-                            (confirmRollbackBatchId === b.id ? (
-                              <div className="inline-flex items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={() => onRollbackBatch(b.id)}
-                                  className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded font-bold text-[11px] cursor-pointer"
-                                >
-                                  Confirm
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmRollbackBatchId(null)}
-                                  className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-bold text-[11px] cursor-pointer"
-                                >
-                                  Cancel
-                                </button>
-                              </div>
-                            ) : (
+                          {b.status === 'ROLLED_BACK' ? (
+                            <span className="text-[11px] font-semibold text-slate-400">
+                              Rolled Back
+                            </span>
+                          ) : confirmRollbackBatchId === b.id ? (
+                            <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => setConfirmRollbackBatchId(b.id)}
-                                className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-bold text-[11px] cursor-pointer"
+                                onClick={() => onRollbackBatch(b.id)}
+                                className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded font-bold text-[11px] cursor-pointer"
                               >
-                                Rollback
+                                Confirm
                               </button>
-                            ))}
+                              <button
+                                type="button"
+                                onClick={() => setConfirmRollbackBatchId(null)}
+                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-bold text-[11px] cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRollbackBatchId(b.id)}
+                              className="px-2.5 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded font-bold text-[11px] cursor-pointer"
+                            >
+                              Rollback
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))

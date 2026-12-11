@@ -300,10 +300,19 @@ class CRMDatabase {
   private serverVersion = 0;
   private pendingActions = 0;
   private isHydrating = false;
+  private lastAutoLinkedCount = 0;
 
   constructor() {
     this.loadState();
     registerAuditRecorder((payload) => this.recordClientAuditEvent(payload));
+  }
+
+  public getLastAutoLinkedCount(): number {
+    return this.lastAutoLinkedCount;
+  }
+
+  public createUploadBatchId(): string {
+    return `batch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   }
 
   public subscribe(listener: () => void): () => void {
@@ -2123,6 +2132,27 @@ class CRMDatabase {
     return this.users.filter((u) => u.role === 'FACULTY' && u.status !== 'INACTIVE');
   }
 
+  private autoLinkStudentsForUserLocal(targetUser: User): number {
+    if (!targetUser || (targetUser.status || 'ACTIVE') === 'INACTIVE') return 0;
+    let linkedCount = 0;
+    this.students.forEach((s) => {
+      if (s.deleted_at || s.mentor_id) return;
+      const candidateName = String(s.mentor_name || s.raw_mentor_name || '').trim();
+      if (!candidateName) return;
+      const matched = matchMentorUserByName(candidateName, [targetUser]);
+      if (matched) {
+        s.mentor_id = targetUser.id;
+        if (!s.mentor_name) s.mentor_name = candidateName;
+        linkedCount++;
+      }
+    });
+    if (linkedCount > 0) {
+      this.students = this.processInitialStudents(this.students);
+      this.saveStudents();
+    }
+    return linkedCount;
+  }
+
   public addUser(userData: Omit<User, 'id'>, adminUser?: User): User {
     const emailLower = (userData.email || '').trim().toLowerCase();
     if (emailLower && this.users.some((u) => u.email.toLowerCase() === emailLower)) {
@@ -2138,6 +2168,7 @@ class CRMDatabase {
       created_at: new Date().toISOString(),
     };
     this.users.push(newUser);
+    this.lastAutoLinkedCount = this.autoLinkStudentsForUserLocal(newUser);
     this.saveUsers();
     if (adminUser) {
       this.logAudit({
@@ -2146,13 +2177,18 @@ class CRMDatabase {
         action: 'ASSIGNMENT',
         entity: 'User',
         entity_id: newUser.id,
-        meta: { name: newUser.name, role: newUser.role, designation: newUser.department },
+        meta: {
+          name: newUser.name,
+          role: newUser.role,
+          designation: newUser.department,
+          linkedStudentsCount: this.lastAutoLinkedCount,
+        },
       });
     }
     this.recordOfflineOnlyAudit({
       activityType: 'Add',
       module: 'Users & Settings',
-      description: `Created staff account "${newUser.name}" (${newUser.role})`,
+      description: `Created staff account "${newUser.name}" (${newUser.role})${this.lastAutoLinkedCount > 0 ? ` · Auto-linked ${this.lastAutoLinkedCount} student(s)` : ''}`,
       status: 'Success',
       recordId: newUser.id,
       fieldName: 'User Account',
@@ -2193,6 +2229,9 @@ class CRMDatabase {
 
     const savedUser = res.data?.user ? { ...newUser, ...res.data.user } : newUser;
     this.users.push(savedUser);
+    const localLinked = this.autoLinkStudentsForUserLocal(savedUser);
+    this.lastAutoLinkedCount =
+      typeof res.data?.linkedStudentsCount === 'number' ? res.data.linkedStudentsCount : localLinked;
     this.saveUsers();
     if (adminUser) {
       this.logAudit({
@@ -2201,7 +2240,12 @@ class CRMDatabase {
         action: 'ASSIGNMENT',
         entity: 'User',
         entity_id: savedUser.id,
-        meta: { name: savedUser.name, role: savedUser.role, designation: savedUser.department },
+        meta: {
+          name: savedUser.name,
+          role: savedUser.role,
+          designation: savedUser.department,
+          linkedStudentsCount: this.lastAutoLinkedCount,
+        },
       });
     }
     this.notifyListeners();
@@ -2322,6 +2366,9 @@ class CRMDatabase {
     this.users[idx] = res.data?.user
       ? { ...this.users[idx], ...cleanPartial, ...res.data.user }
       : { ...this.users[idx], ...cleanPartial };
+    const localLinked = this.autoLinkStudentsForUserLocal(this.users[idx]);
+    this.lastAutoLinkedCount =
+      typeof res.data?.linkedStudentsCount === 'number' ? res.data.linkedStudentsCount : localLinked;
     this.saveUsers();
     this.syncActiveAuthSessionIfSelf(this.users[idx]);
     if (adminUser) {
@@ -2336,6 +2383,110 @@ class CRMDatabase {
     }
     this.notifyListeners();
     return this.users[idx];
+  }
+
+  public async addUsersBulkAsync(
+    usersList: Omit<User, 'id'>[],
+    fileName: string,
+    adminUser?: User
+  ): Promise<{ addedCount: number; skippedDuplicates: number; linkedStudentsCount: number }> {
+    if (!usersList.length) {
+      throw new Error('No valid staff accounts found in file.');
+    }
+
+    const existingEmails = new Set(
+      this.users.map((u) => String(u.email || '').trim().toLowerCase()).filter(Boolean)
+    );
+    const existingUsernames = new Set(
+      this.users.map((u) => String(u.username || u.email || '').trim().toLowerCase()).filter(Boolean)
+    );
+
+    const prepared: User[] = [];
+    let localSkipped = 0;
+
+    usersList.forEach((raw, idx) => {
+      const emailLower = String(raw.email || '').trim().toLowerCase();
+      const usernameLower = String(raw.username || emailLower).trim().toLowerCase();
+      if (!emailLower || !raw.name?.trim() || existingEmails.has(emailLower) || (usernameLower && existingUsernames.has(usernameLower))) {
+        localSkipped++;
+        return;
+      }
+      existingEmails.add(emailLower);
+      if (usernameLower) existingUsernames.add(usernameLower);
+      prepared.push({
+        id: `user-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        ...raw,
+        email: emailLower,
+        username: usernameLower,
+        status: raw.status || 'ACTIVE',
+        failed_logins: 0,
+        created_at: raw.created_at || new Date().toISOString(),
+      });
+    });
+
+    if (prepared.length === 0) {
+      throw new Error('All staff rows in the file already exist in the system.');
+    }
+
+    const res = await this.pushActionToServer('USERS_BULK_IMPORT', {
+      users: prepared,
+      fileName,
+    });
+    if (!res.ok) {
+      throw new Error(res.error || 'Failed to bulk import staff accounts on server.');
+    }
+
+    const savedList: User[] = Array.isArray(res.data?.addedUsers) ? res.data.addedUsers : prepared;
+    let localLinked = 0;
+    savedList.forEach((u) => {
+      if (!this.users.some((x) => x.id === u.id)) {
+        this.users.push(u);
+      }
+      localLinked += this.autoLinkStudentsForUserLocal(u);
+    });
+    this.saveUsers();
+
+    const linkedStudentsCount =
+      typeof res.data?.linkedStudentsCount === 'number' ? res.data.linkedStudentsCount : localLinked;
+    const skippedDuplicates =
+      localSkipped + (typeof res.data?.skippedDuplicates === 'number' ? res.data.skippedDuplicates : 0);
+
+    if (adminUser) {
+      this.logAudit({
+        user_name: adminUser.name,
+        user_role: adminUser.role,
+        action: 'ASSIGNMENT',
+        entity: 'User',
+        entity_id: `bulk-${savedList.length}`,
+        meta: {
+          addedCount: savedList.length,
+          skippedDuplicates,
+          linkedStudentsCount,
+          fileName,
+        },
+      });
+    }
+
+    this.recordOfflineOnlyAudit({
+      activityType: 'Import',
+      module: 'Users & Settings',
+      description: `Bulk imported ${savedList.length} staff accounts from "${fileName}" (${linkedStudentsCount} existing students auto-linked)`,
+      status: 'Success',
+      fileName,
+      totalRecords: usersList.length,
+      successfulRecords: savedList.length,
+      duplicateRecords: skippedDuplicates,
+      userId: adminUser?.id,
+      userName: adminUser?.name,
+      userRole: adminUser?.role,
+    });
+
+    this.notifyListeners();
+    return {
+      addedCount: savedList.length,
+      skippedDuplicates,
+      linkedStudentsCount,
+    };
   }
 
   public deleteUser(id: string, adminUser?: User): void {
@@ -4447,11 +4598,13 @@ class CRMDatabase {
   // --------------------------------------------------------------------------
   // UPLOAD CENTER, BATCHES & ROLLBACK (Section 7.6)
   // --------------------------------------------------------------------------
-  public recordUploadBatch(batch: Omit<UploadBatch, 'id' | 'uploaded_at'>): UploadBatch {
+  public recordUploadBatch(
+    batch: Omit<UploadBatch, 'id' | 'uploaded_at'> & { id?: string }
+  ): UploadBatch {
     const newBatch: UploadBatch = {
-      id: `batch-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       uploaded_at: new Date().toISOString(),
       ...batch,
+      id: batch.id || this.createUploadBatchId(),
     };
     this.uploadBatches.unshift(newBatch);
     this.saveBatches();
@@ -4487,23 +4640,53 @@ class CRMDatabase {
     let rolledBack = 0;
     let retained = 0;
 
-    // Identify rows belonging to this batch
-    this.students.forEach((s) => {
-      if (s.upload_batch_id === batchId) {
-        // If has call history or active campaign assignment, KEEP IT! (Section 7.6)
-        const hasHistory = this.callLogs.some((c) => c.student_id === s.admission_no) ||
-                           this.campaignAssignments.some((a) => a.student_id === s.admission_no);
+    if (batch.type === 'EXAM') {
+      const before = this.exams.length;
+      this.exams = this.exams.filter((e) => e.upload_batch_id !== batchId);
+      rolledBack = before - this.exams.length;
+      this.saveExams();
+    } else if (batch.type === 'ATTENDANCE') {
+      const before = this.attendance.length;
+      this.attendance = this.attendance.filter((a) => a.upload_batch_id !== batchId);
+      rolledBack = before - this.attendance.length;
+      this.saveAttendance();
+    } else if (batch.type === 'LEADS' || batch.type === 'INTERNAL_DATA') {
+      this.externalLeads = this.externalLeads.filter((l) => {
+        if (l.upload_batch_id !== batchId) return true;
+        const hasHistory =
+          this.callLogs.some((c) => c.lead_id === l.id || c.student_id === l.id) ||
+          this.campaignAssignments.some((a) => a.student_id === l.id) ||
+          Boolean(l.last_call_date) ||
+          Boolean(l.last_remark && l.last_remark.trim()) ||
+          (Boolean(l.status) && l.status !== 'NEW');
         if (hasHistory) {
           retained++;
-        } else {
-          s.deleted_at = new Date().toISOString();
-          rolledBack++;
+          return true;
         }
-      }
-    });
+        rolledBack++;
+        return false;
+      });
+      this.saveLeads();
+    } else {
+      // ADMISSION (default)
+      this.students.forEach((s) => {
+        if (s.upload_batch_id === batchId && !s.deleted_at) {
+          // If has call history or active campaign assignment, KEEP IT! (Section 7.6)
+          const hasHistory =
+            this.callLogs.some((c) => c.student_id === s.admission_no) ||
+            this.campaignAssignments.some((a) => a.student_id === s.admission_no);
+          if (hasHistory) {
+            retained++;
+          } else {
+            s.deleted_at = new Date().toISOString();
+            rolledBack++;
+          }
+        }
+      });
+      this.saveStudents();
+    }
 
     batch.status = 'ROLLED_BACK';
-    this.saveStudents();
     this.saveBatches();
 
     if (adminUser) {
@@ -4513,14 +4696,14 @@ class CRMDatabase {
         action: 'ROLLBACK',
         entity: 'UploadBatch',
         entity_id: batchId,
-        meta: { rolledBack, retained },
+        meta: { type: batch.type, rolledBack, retained },
       });
     }
 
     this.recordOfflineOnlyAudit({
       activityType: 'Restore',
       module: 'Upload Center',
-      description: `Rolled back upload batch "${batch.file_name}" (${rolledBack} reversed, ${retained} retained)`,
+      description: `Rolled back ${batch.type} batch "${batch.file_name}" (${rolledBack} reversed, ${retained} retained)`,
       status: 'Success',
       recordId: batchId,
       fileName: batch.file_name,
@@ -4959,7 +5142,11 @@ class CRMDatabase {
     this.notifyListeners();
   }
 
-  public addExternalLeadsBatch(leads: Omit<ExternalLead, 'id' | 'created_at'>[]) {
+  public addExternalLeadsBatch(
+    leads: Omit<ExternalLead, 'id' | 'created_at'>[],
+    uploadBatchId?: string,
+    fileName?: string
+  ) {
     const existingMobiles = new Set(this.externalLeads.map((l) => l.mobile.replace(/\D/g, '')));
     const newItems: ExternalLead[] = [];
 
@@ -4969,6 +5156,7 @@ class CRMDatabase {
       const leadItem: ExternalLead = {
         id: `lead-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
         ...l,
+        upload_batch_id: l.upload_batch_id || uploadBatchId,
         possible_duplicate: isDup,
         created_at: new Date().toISOString(),
       };
@@ -4978,7 +5166,7 @@ class CRMDatabase {
 
     this.externalLeads = [...newItems, ...this.externalLeads];
     this.saveLeads();
-    this.pushActionToServer('LEADS_ADD_BATCH', { leads: newItems });
+    this.pushActionToServer('LEADS_ADD_BATCH', { leads: newItems, uploadBatchId, fileName });
     this.notifyListeners();
     return newItems.length;
   }
@@ -4986,10 +5174,14 @@ class CRMDatabase {
   // --------------------------------------------------------------------------
   // ACADEMIC DATA: EXAMS & ATTENDANCE (Section 7.3 & 7.4)
   // --------------------------------------------------------------------------
-  public addExamResults(results: ExamResult[]) {
-    this.exams = [...results, ...this.exams];
+  public addExamResults(results: ExamResult[], uploadBatchId?: string, fileName?: string) {
+    const tagged = results.map((r) => ({
+      ...r,
+      upload_batch_id: r.upload_batch_id || uploadBatchId,
+    }));
+    this.exams = [...tagged, ...this.exams];
     this.saveExams();
-    this.pushActionToServer('EXAMS_ADD', { results });
+    this.pushActionToServer('EXAMS_ADD', { results: tagged, uploadBatchId, fileName });
     this.notifyListeners();
   }
 
@@ -4997,10 +5189,14 @@ class CRMDatabase {
     return this.exams.find((e) => e.student_id === studentId);
   }
 
-  public addAttendanceRecords(records: AttendanceRecord[]) {
-    this.attendance = [...records, ...this.attendance];
+  public addAttendanceRecords(records: AttendanceRecord[], uploadBatchId?: string, fileName?: string) {
+    const tagged = records.map((r) => ({
+      ...r,
+      upload_batch_id: r.upload_batch_id || uploadBatchId,
+    }));
+    this.attendance = [...tagged, ...this.attendance];
     this.saveAttendance();
-    this.pushActionToServer('ATTENDANCE_ADD', { records });
+    this.pushActionToServer('ATTENDANCE_ADD', { records: tagged, uploadBatchId, fileName });
     this.notifyListeners();
   }
 
@@ -6144,7 +6340,8 @@ class CRMDatabase {
 
   public async registerAdmissionsBatchAsync(
     students: Student[],
-    fileName?: string
+    fileName?: string,
+    uploadBatchId?: string
   ): Promise<{ count: number; recovery?: AutoRecoveryReport }> {
     if (!students.length) return { count: 0 };
 
@@ -6161,16 +6358,25 @@ class CRMDatabase {
 
     const preparedStudents = students.map((st) => {
       const mName = st.mentor_name?.trim();
-      if (!st.mentor_id && mName) {
+      const nextSt: Student =
+        uploadBatchId && !existingAdmSet.has(st.admission_no) && !st.upload_batch_id
+          ? { ...st, upload_batch_id: uploadBatchId }
+          : { ...st };
+      if (!nextSt.mentor_id && mName) {
         const matched = matchMentorUserByName(mName, this.users);
         if (matched) {
-          return { ...st, mentor_id: matched.id, mentor_name: mName };
+          nextSt.mentor_id = matched.id;
+          nextSt.mentor_name = mName;
         }
       }
-      return st;
+      return nextSt;
     });
 
-    const res = await this.pushActionToServer('ADMISSIONS_REGISTER', { students: preparedStudents, fileName });
+    const res = await this.pushActionToServer('ADMISSIONS_REGISTER', {
+      students: preparedStudents,
+      fileName,
+      uploadBatchId,
+    });
     if (!res.ok) {
       throw new Error(res.error || 'Failed to save uploaded admissions on server.');
     }
@@ -6181,9 +6387,33 @@ class CRMDatabase {
       preparedStudents.forEach((st) => {
         const idx = this.students.findIndex((s) => s.admission_no === st.admission_no);
         if (idx >= 0) {
-          this.students[idx] = { ...this.students[idx], ...st };
+          const existing = this.students[idx];
+          const hasManualTransfer = Array.isArray(existing.batch_history) && existing.batch_history.length > 0;
+          const revertedFromManualBatch =
+            hasManualTransfer &&
+            Boolean(st.batch_name) &&
+            existing.batch_history!.some((bh) => bh.fromBatch === st.batch_name) &&
+            st.batch_name !== existing.batch_name;
+          const latestTransfer = hasManualTransfer
+            ? existing.batch_history![existing.batch_history!.length - 1]
+            : undefined;
+          const revertedFromManualCourse =
+            revertedFromManualBatch &&
+            Boolean(latestTransfer?.toCourse) &&
+            Boolean(existing.course_name) &&
+            (!st.course_name || existing.batch_history!.some((bh) => bh.fromCourse === st.course_name));
+
+          this.students[idx] = {
+            ...existing,
+            ...st,
+            upload_batch_id: existing.upload_batch_id,
+            batch_name: revertedFromManualBatch ? existing.batch_name : (st.batch_name || existing.batch_name),
+            course_name: revertedFromManualCourse ? existing.course_name : (st.course_name || existing.course_name),
+          };
         } else {
-          this.students.push(st);
+          this.students.push(
+            uploadBatchId && !st.upload_batch_id ? { ...st, upload_batch_id: uploadBatchId } : st
+          );
         }
       });
       this.students = this.processInitialStudents(this.students);

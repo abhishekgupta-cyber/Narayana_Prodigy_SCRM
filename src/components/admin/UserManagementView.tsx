@@ -27,10 +27,13 @@ import {
   GitBranch,
   LogIn,
   Loader2,
+  Upload,
+  FileSpreadsheet,
 } from 'lucide-react';
 import { Role, User } from '../../types/crm';
 import { crmDb } from '../../services/db';
 import { trackClientAudit } from '../../services/auditTracker';
+import { generateSampleTemplate, parseBulkStaffUsers } from '../../services/excelIngestion';
 import { SpatialModal } from '../common/SpatialModal';
 
 interface UserManagementViewProps {
@@ -82,6 +85,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
   const [directLoggingUserId, setDirectLoggingUserId] = useState<string | null>(null);
   const [serverHealth, setServerHealth] = useState<Awaited<ReturnType<typeof crmDb.getServerHealth>> | null>(null);
   const [isSyncingNow, setIsSyncingNow] = useState(false);
+
+  // Bulk Excel/CSV Staff Upload State
+  const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
+  const [bulkFileName, setBulkFileName] = useState('');
+  const [bulkParsedUsers, setBulkParsedUsers] = useState<Omit<User, 'id'>[]>([]);
+  const [bulkErrors, setBulkErrors] = useState<string[]>([]);
+  const [bulkDuplicateCount, setBulkDuplicateCount] = useState(0);
+  const [bulkIsParsing, setBulkIsParsing] = useState(false);
+  const [bulkIsImporting, setBulkIsImporting] = useState(false);
+  const [bulkErrorMsg, setBulkErrorMsg] = useState('');
 
   const loadHealth = async () => {
     const health = await crmDb.getServerHealth();
@@ -206,12 +219,15 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           },
           currentUser
         );
+        const linkedCount = crmDb.getLastAutoLinkedCount();
+        const linkNote =
+          linkedCount > 0 ? ` · Auto-linked ${linkedCount} existing student(s).` : '';
         const roleLabel =
           role === 'SUPER_ADMIN' ? 'Admin' : role === 'FACULTY' ? 'Faculty Member' : 'Mentor';
         showSuccess(
-          password.trim()
+          (password.trim()
             ? `User ${name.trim()} (${roleLabel}) & new password saved to Cloud DB & synced to code.`
-            : `User ${name.trim()} (${roleLabel}) updated in Cloud DB & code.`
+            : `User ${name.trim()} (${roleLabel}) updated in Cloud DB & code.`) + linkNote
         );
       } else {
         if (!password.trim()) {
@@ -235,13 +251,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           },
           currentUser
         );
+        const linkedCount = crmDb.getLastAutoLinkedCount();
+        const linkNote =
+          linkedCount > 0 ? ` · Auto-linked ${linkedCount} existing unmapped student(s)!` : '';
         const createdLabel =
           role === 'SUPER_ADMIN'
             ? 'Administrator'
             : role === 'FACULTY'
             ? 'Faculty Member'
             : 'Academic Mentor';
-        showSuccess(`New ${createdLabel} created & synced to Cloud DB + code.`);
+        showSuccess(`New ${createdLabel} created & synced to Cloud DB + code.${linkNote}`);
       }
 
       setIsModalOpen(false);
@@ -250,6 +269,72 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
       setFormError(err.message || 'Operation failed.');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleOpenBulkUpload = () => {
+    setBulkFileName('');
+    setBulkParsedUsers([]);
+    setBulkErrors([]);
+    setBulkDuplicateCount(0);
+    setBulkErrorMsg('');
+    setBulkIsParsing(false);
+    setBulkIsImporting(false);
+    setIsBulkModalOpen(true);
+  };
+
+  const handleBulkFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setBulkErrorMsg('');
+    setBulkIsParsing(true);
+    try {
+      const result = await parseBulkStaffUsers(file, users, (plainPw) =>
+        crmDb.hashPassword(plainPw)
+      );
+      setBulkFileName(file.name);
+      setBulkParsedUsers(result.records);
+      setBulkErrors(result.errors);
+      setBulkDuplicateCount(result.duplicateCount);
+      if (result.records.length === 0 && result.errors.length > 0) {
+        setBulkErrorMsg('No valid new staff rows could be parsed. Review the row errors below.');
+      }
+    } catch (err: any) {
+      setBulkFileName(file.name);
+      setBulkParsedUsers([]);
+      setBulkErrors([]);
+      setBulkErrorMsg(err?.message || 'Failed to parse the staff Excel/CSV file.');
+    } finally {
+      setBulkIsParsing(false);
+    }
+  };
+
+  const handleConfirmBulkImport = async () => {
+    if (bulkParsedUsers.length === 0) return;
+    setBulkErrorMsg('');
+    setBulkIsImporting(true);
+    try {
+      const res = await crmDb.addUsersBulkAsync(
+        bulkParsedUsers,
+        bulkFileName || 'Staff_Bulk_Import.xlsx',
+        currentUser
+      );
+      setIsBulkModalOpen(false);
+      const parts = [`Imported ${res.addedCount} staff account(s) & synced to Cloud DB`];
+      if (res.skippedDuplicates > 0) {
+        parts.push(`${res.skippedDuplicates} duplicate(s) skipped`);
+      }
+      if (res.linkedStudentsCount > 0) {
+        parts.push(`${res.linkedStudentsCount} existing student(s) auto-linked`);
+      }
+      showSuccess(parts.join(' · ') + '.');
+      refreshList();
+    } catch (err: any) {
+      setBulkErrorMsg(err?.message || 'Bulk staff import failed.');
+    } finally {
+      setBulkIsImporting(false);
     }
   };
 
@@ -463,6 +548,16 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
           >
             <RefreshCw className={`w-3.5 h-3.5 text-emerald-700 ${isSyncingNow ? 'animate-spin' : ''}`} />
             <span>{isSyncingNow ? 'Syncing...' : 'Sync Cloud & GitHub Now'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleOpenBulkUpload}
+            className="px-3.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded-lg text-xs font-bold transition-all shadow-2xs flex items-center gap-1.5 cursor-pointer"
+            title="Upload multiple mentors, faculty, or admins together via Excel or CSV"
+          >
+            <Upload className="w-3.5 h-3.5 text-indigo-600" />
+            <span>Bulk Upload (Excel/CSV)</span>
           </button>
 
           <button
@@ -714,6 +809,7 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
         maxWidthClass="max-w-lg"
+        zIndexClass="z-[60]"
         subtitle="Admin Console · RBAC Security"
         title={editingUser ? `Update Account: ${editingUser.name}` : 'Register New Academic Staff Member'}
       >
@@ -903,6 +999,177 @@ export const UserManagementView: React.FC<UserManagementViewProps> = ({
             </button>
           </div>
         </form>
+      </SpatialModal>
+
+      {/* Bulk Excel/CSV Staff Upload Modal */}
+      <SpatialModal
+        isOpen={isBulkModalOpen}
+        onClose={() => {
+          if (!bulkIsImporting) setIsBulkModalOpen(false);
+        }}
+        maxWidthClass="max-w-3xl"
+        zIndexClass="z-[60]"
+        subtitle="Admin Console · Bulk Staff & Mentor Onboarding"
+        title="Bulk Upload Staff & Mentors (Excel / CSV)"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="np-spatial-inner-card p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-0.5">
+              <div className="font-bold text-white flex items-center gap-1.5">
+                <FileSpreadsheet className="w-4 h-4 text-amber-300" />
+                <span>Step 1: Prepare your Excel/CSV sheet</span>
+              </div>
+              <p className="text-[11px] text-[#cdd7ff]/85">
+                Required columns: <strong>Name</strong>, <strong>Email</strong>, <strong>Password</strong>. Optional: Username, Role (MENTOR / FACULTY / SUPER_ADMIN), Designation, Mobile Number, Daily Call Goal, Force Password Reset.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => generateSampleTemplate('STAFF')}
+              className="px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white font-bold text-xs flex items-center gap-1.5 shrink-0 cursor-pointer border border-white/20"
+            >
+              <Download className="w-3.5 h-3.5 text-amber-300" />
+              <span>Download Sample Excel</span>
+            </button>
+          </div>
+
+          <div className="np-spatial-inner-card p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <div className="font-bold text-white">Step 2: Select Staff Excel / CSV File</div>
+                <p className="text-[11px] text-[#cdd7ff]/80">
+                  Existing unmapped students whose mentor name matches will automatically link upon import.
+                </p>
+              </div>
+              <label className="np-clay px-4 py-2 font-bold inline-flex items-center gap-2 cursor-pointer shrink-0">
+                {bulkIsParsing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Upload className="w-4 h-4" />
+                )}
+                <span>{bulkIsParsing ? 'Reading File...' : bulkFileName ? 'Choose Different File' : 'Upload .xlsx / .csv'}</span>
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  onChange={(e) => void handleBulkFileChange(e)}
+                />
+              </label>
+            </div>
+
+            {bulkErrorMsg && (
+              <div className="p-2.5 bg-rose-500/20 border border-rose-300/40 text-rose-100 rounded-xl font-semibold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{bulkErrorMsg}</span>
+              </div>
+            )}
+
+            {bulkFileName && (
+              <div className="grid grid-cols-3 gap-2.5 pt-1">
+                <div className="rounded-xl bg-white/10 p-2.5 border border-white/15">
+                  <div className="text-[10px] text-[#cdd7ff]/80 uppercase font-bold">File</div>
+                  <div className="font-bold text-white truncate" title={bulkFileName}>
+                    {bulkFileName}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-emerald-500/20 p-2.5 border border-emerald-300/30">
+                  <div className="text-[10px] text-emerald-100 uppercase font-bold">Ready to Create</div>
+                  <div className="text-base font-extrabold text-white tabular-nums">
+                    {bulkParsedUsers.length}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-amber-500/20 p-2.5 border border-amber-300/30">
+                  <div className="text-[10px] text-amber-100 uppercase font-bold">Skipped / Errors</div>
+                  <div className="text-base font-extrabold text-white tabular-nums">
+                    {bulkErrors.length} {bulkDuplicateCount > 0 ? `(${bulkDuplicateCount} dup)` : ''}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {bulkParsedUsers.length > 0 && (
+            <div className="rounded-xl overflow-hidden border border-white/20 bg-white/95 text-slate-900">
+              <div className="px-3 py-2 bg-slate-100 border-b border-slate-200 font-bold text-[11px] text-slate-700 flex items-center justify-between">
+                <span>Preview Ready Accounts ({bulkParsedUsers.length})</span>
+                <span className="text-emerald-700">Passwords hashed securely before upload</span>
+              </div>
+              <div className="max-h-56 overflow-y-auto overflow-x-auto">
+                <table className="w-full text-left border-collapse text-[11px]">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase text-[10px]">
+                    <tr>
+                      <th className="py-2 px-3">Name</th>
+                      <th className="py-2 px-3">Email</th>
+                      <th className="py-2 px-3">Login ID</th>
+                      <th className="py-2 px-3">Role</th>
+                      <th className="py-2 px-3">Mobile</th>
+                      <th className="py-2 px-3">Target</th>
+                      <th className="py-2 px-3">1st-Login Reset</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {bulkParsedUsers.slice(0, 50).map((u, i) => (
+                      <tr key={`${u.email}-${i}`}>
+                        <td className="py-1.5 px-3 font-bold text-slate-900">{u.name}</td>
+                        <td className="py-1.5 px-3 font-mono">{u.email}</td>
+                        <td className="py-1.5 px-3 font-mono text-slate-600">{u.username}</td>
+                        <td className="py-1.5 px-3 font-bold">{u.role}</td>
+                        <td className="py-1.5 px-3 font-mono">{u.mobile_number || '—'}</td>
+                        <td className="py-1.5 px-3 font-mono">{u.daily_call_goal}</td>
+                        <td className="py-1.5 px-3">
+                          {u.must_change_password ? 'Required' : 'Optional'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {bulkParsedUsers.length > 50 && (
+                  <div className="p-2 text-center text-[10px] text-slate-500 bg-slate-50 border-t border-slate-200">
+                    Showing first 50 rows of {bulkParsedUsers.length} ready staff accounts.
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {bulkErrors.length > 0 && (
+            <div className="rounded-xl p-3 bg-amber-500/15 border border-amber-300/35 text-amber-100 space-y-1 max-h-32 overflow-y-auto">
+              <div className="font-bold text-[11px] uppercase">Skipped Rows / Warnings:</div>
+              {bulkErrors.slice(0, 20).map((errMsg, idx) => (
+                <div key={idx} className="text-[11px]">
+                  • {errMsg}
+                </div>
+              ))}
+              {bulkErrors.length > 20 && (
+                <div className="text-[10px] opacity-80">...and {bulkErrors.length - 20} more warning(s).</div>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-white/15">
+            <button
+              type="button"
+              disabled={bulkIsImporting}
+              onClick={() => setIsBulkModalOpen(false)}
+              className="px-4 py-2 rounded-xl border border-white/25 bg-white/10 hover:bg-white/20 text-white font-bold cursor-pointer disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={bulkParsedUsers.length === 0 || bulkIsImporting || bulkIsParsing}
+              onClick={() => void handleConfirmBulkImport()}
+              className="np-clay px-5 py-2 disabled:opacity-50 font-bold cursor-pointer inline-flex items-center gap-1.5"
+            >
+              {bulkIsImporting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>
+                {bulkIsImporting
+                  ? 'Importing & Linking...'
+                  : `Import ${bulkParsedUsers.length} Staff Account(s)`}
+              </span>
+            </button>
+          </div>
+        </div>
       </SpatialModal>
     </div>
   );

@@ -331,6 +331,20 @@ export async function parseMasterAdmissions(
     // 1. Primary Check: Exact Admission No match -> UPSERT
     if (existingByAdmission.has(admission_no)) {
       const prev = existingByAdmission.get(admission_no)!;
+      const incomingBatch = explicitBatch || rawCourseName || prev.batch_name || batchName;
+      const incomingCourse = courseName || prev.course_name;
+      const hasManualTransfer = Array.isArray(prev.batch_history) && prev.batch_history.length > 0;
+      const revertedFromManualBatch =
+        hasManualTransfer &&
+        prev.batch_history!.some((bh) => bh.fromBatch === incomingBatch) &&
+        incomingBatch !== prev.batch_name;
+      const latestTransfer = hasManualTransfer ? prev.batch_history![prev.batch_history!.length - 1] : undefined;
+      const revertedFromManualCourse =
+        revertedFromManualBatch &&
+        Boolean(latestTransfer?.toCourse) &&
+        Boolean(prev.course_name) &&
+        (!courseName || prev.batch_history!.some((bh) => bh.fromCourse === courseName));
+
       const updated: Student = {
         ...prev,
         academic_year: academicYear || prev.academic_year,
@@ -349,7 +363,7 @@ export async function parseMasterAdmissions(
         state_name: stateName || prev.state_name,
         district_name: districtName || prev.district_name,
         pin_code: pinCode || prev.pin_code,
-        course_name: courseName || prev.course_name,
+        course_name: revertedFromManualCourse ? prev.course_name : incomingCourse,
         course_type: courseType || prev.course_type,
         course_group: courseGroup || prev.course_group,
         course_class: courseClass || prev.course_class,
@@ -357,7 +371,7 @@ export async function parseMasterAdmissions(
         mentor_name: cleanMentorName || prev.mentor_name,
         raw_mentor_name: cleanMentorName || prev.raw_mentor_name,
         course_category: courseCategory || prev.course_category,
-        batch_name: explicitBatch || rawCourseName || prev.batch_name || batchName,
+        batch_name: revertedFromManualBatch ? prev.batch_name : incomingBatch,
         admission_date: parsedAdmissionDate || prev.admission_date,
         aadhaar_number: aadhaarNumber || prev.aadhaar_number,
         payment_date: parsedPaymentDate || prev.payment_date,
@@ -853,7 +867,7 @@ export function parseExcelAttendanceMatrix(
  * Generates Downloadable Sample Templates (.xlsx)
  */
 export function generateSampleTemplate(
-  type: 'ADMISSIONS' | 'EXAMS' | 'ATTENDANCE' | 'LEADS' | 'INTERNAL_DATA'
+  type: 'ADMISSIONS' | 'EXAMS' | 'ATTENDANCE' | 'LEADS' | 'INTERNAL_DATA' | 'STAFF'
 ): void {
   const wb = XLSX.utils.book_new();
 
@@ -1002,6 +1016,39 @@ export function generateSampleTemplate(
       module: 'Upload Center',
       reportName: 'Internal Data Upload Template',
       description: 'Downloaded Internal Data sample Excel template',
+    });
+  } else if (type === 'STAFF') {
+    const sampleData = [
+      {
+        'Name': 'Rohit Yogi',
+        'Email': 'rohit.yogi@narayanagroup.com',
+        'Username': 'rohit.yogi',
+        'Password': 'Mentor@2026',
+        'Role': 'MENTOR',
+        'Designation': 'Senior Academic Mentor',
+        'Mobile Number': '9876543210',
+        'Daily Call Goal': 60,
+        'Force Password Reset': 'YES',
+      },
+      {
+        'Name': 'Priya Sharma',
+        'Email': 'priya.sharma@narayanagroup.com',
+        'Username': 'priya.sharma',
+        'Password': 'Faculty@2026',
+        'Role': 'FACULTY',
+        'Designation': 'Physics Faculty',
+        'Mobile Number': '9876543211',
+        'Daily Call Goal': 0,
+        'Force Password Reset': 'YES',
+      },
+    ];
+    const ws = XLSX.utils.json_to_sheet(sampleData);
+    XLSX.utils.book_append_sheet(wb, ws, 'Staff Import');
+    writeAuditedXLSXWorkbook(wb, 'Narayana_Prodigy_Staff_Upload_Template.xlsx', {
+      activityType: 'Download',
+      module: 'Users & Settings',
+      reportName: 'Bulk Staff Upload Template',
+      description: 'Downloaded Bulk Staff / Mentor Excel template',
     });
   } else {
     const sampleData = [
@@ -2829,3 +2876,192 @@ export function exportConsolidatedDirectoryXLSX(
     { compression: true }
   );
 }
+
+/**
+ * Parses Bulk Staff / Mentor Excel or CSV upload
+ * Hashes initial passwords immediately and checks email/username uniqueness.
+ */
+export async function parseBulkStaffUsers(
+  file: File,
+  existingUsers: User[],
+  hashFn: (plainPassword: string) => string
+): Promise<IngestionResult<Omit<User, 'id'>>> {
+  const workbook = await readWorkbookFromFile(file);
+  const sheetName = workbook.SheetNames[0];
+  if (!sheetName) {
+    throw new Error('The uploaded workbook contains no sheets.');
+  }
+  const sheet = workbook.Sheets[sheetName];
+  const rows: Record<string, any>[] = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+
+  const nonEmptyRows = rows.filter((r) =>
+    Object.values(r).some((v) => String(v ?? '').trim() !== '')
+  );
+  if (nonEmptyRows.length === 0) {
+    throw new Error('The uploaded file does not contain any staff rows.');
+  }
+
+  const seenEmails = new Set(
+    (existingUsers || []).map((u) => String(u.email || '').trim().toLowerCase()).filter(Boolean)
+  );
+  const seenUsernames = new Set(
+    (existingUsers || [])
+      .map((u) => String(u.username || u.email || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const records: Omit<User, 'id'>[] = [];
+  const errors: string[] = [];
+  let successCount = 0;
+  let duplicateCount = 0;
+  let errorCount = 0;
+
+  rows.forEach((row, idx) => {
+    const hasAnyData = Object.values(row).some((v) => String(v ?? '').trim() !== '');
+    if (!hasAnyData) return;
+
+    const rowNum = idx + 2;
+    const name = String(
+      getFieldByAliases(row, ['Name', 'Full Name', 'Staff Name', 'Mentor Name', 'User Name']) || ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    const rawEmail = String(
+      getFieldByAliases(row, ['Email', 'Email Address', 'Institutional Email', 'Mail']) || ''
+    )
+      .trim()
+      .toLowerCase();
+
+    const rawUsername = String(
+      getFieldByAliases(row, ['Username', 'User ID', 'Staff ID', 'Login ID', 'Login Username']) || ''
+    )
+      .trim()
+      .toLowerCase();
+    const username = rawUsername || rawEmail;
+
+    const rawPassword = String(
+      getFieldByAliases(row, ['Password', 'Initial Password', 'Pass', 'Temp Password']) || ''
+    ).trim();
+
+    const rawRole = String(
+      getFieldByAliases(row, ['Role', 'Staff Role', 'Access Role', 'Account Type']) || ''
+    )
+      .trim()
+      .toUpperCase();
+
+    const rawDesignation = String(
+      getFieldByAliases(row, ['Designation', 'Department', 'Operational Role', 'Title']) || ''
+    ).trim();
+
+    const rawMobile = String(
+      getFieldByAliases(row, ['Mobile Number', 'Mobile', 'Phone', 'Phone Number', 'Contact', 'WhatsApp']) || ''
+    ).trim();
+    const digitsOnly = cleanDigits(rawMobile);
+    const mobile = digitsOnly.length > 10 ? digitsOnly.slice(-10) : digitsOnly;
+
+    const rawGoal = getFieldByAliases(row, ['Daily Call Goal', 'Daily Target', 'Call Goal', 'Target']);
+    const rawForceReset = String(
+      getFieldByAliases(row, [
+        'Force Password Reset',
+        'Must Change Password',
+        'Reset On First Login',
+        'Force Reset',
+      ]) || ''
+    )
+      .trim()
+      .toUpperCase();
+
+    if (!name) {
+      errors.push(`Row #${rowNum}: Missing staff Name.`);
+      errorCount++;
+      return;
+    }
+
+    if (!rawEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      errors.push(`Row #${rowNum} (${name}): Invalid or missing Email "${rawEmail}".`);
+      errorCount++;
+      return;
+    }
+
+    if (!rawPassword || rawPassword.length < 4) {
+      errors.push(`Row #${rowNum} (${name}): Password is required (min 4 characters).`);
+      errorCount++;
+      return;
+    }
+
+    let role: 'MENTOR' | 'SUPER_ADMIN' | 'FACULTY' = 'MENTOR';
+    if (rawRole) {
+      if (['MENTOR', 'ACADEMIC MENTOR', 'COUNSELOR', 'COUNSELLOR'].includes(rawRole)) {
+        role = 'MENTOR';
+      } else if (['FACULTY', 'TEACHER', 'LECTURER', 'PROFESSOR'].includes(rawRole)) {
+        role = 'FACULTY';
+      } else if (['SUPER_ADMIN', 'SUPERADMIN', 'ADMIN', 'ADMINISTRATOR'].includes(rawRole)) {
+        role = 'SUPER_ADMIN';
+      } else {
+        errors.push(`Row #${rowNum} (${name}): Invalid Role "${rawRole}". Use MENTOR, FACULTY, or SUPER_ADMIN.`);
+        errorCount++;
+        return;
+      }
+    }
+
+    if (seenEmails.has(rawEmail)) {
+      errors.push(`Row #${rowNum} (${name}): Email "${rawEmail}" already exists — skipped.`);
+      duplicateCount++;
+      errorCount++;
+      return;
+    }
+
+    if (username && seenUsernames.has(username)) {
+      errors.push(`Row #${rowNum} (${name}): Login ID/Username "${username}" already exists — skipped.`);
+      duplicateCount++;
+      errorCount++;
+      return;
+    }
+
+    seenEmails.add(rawEmail);
+    if (username) seenUsernames.add(username);
+
+    const parsedGoal = Number(rawGoal);
+    const dailyCallGoal =
+      rawGoal !== '' && !Number.isNaN(parsedGoal) && parsedGoal >= 0
+        ? Math.floor(parsedGoal)
+        : role === 'MENTOR'
+        ? 60
+        : 0;
+
+    const mustChangePassword = ['NO', 'FALSE', '0', 'N'].includes(rawForceReset) ? false : true;
+    const defaultDesignation =
+      role === 'SUPER_ADMIN'
+        ? 'Administrator'
+        : role === 'FACULTY'
+        ? 'Faculty Member'
+        : 'Senior Academic Mentor';
+
+    records.push({
+      name,
+      email: rawEmail,
+      username,
+      role,
+      department: rawDesignation || defaultDesignation,
+      mobile_number: mobile,
+      daily_call_goal: dailyCallGoal,
+      status: 'ACTIVE',
+      must_change_password: mustChangePassword,
+      password_hash: hashFn(rawPassword),
+      failed_logins: 0,
+      created_at: new Date().toISOString(),
+    });
+    successCount++;
+  });
+
+  return {
+    successCount,
+    updatedCount: 0,
+    duplicateCount,
+    errorCount,
+    errors,
+    records,
+  };
+}
+

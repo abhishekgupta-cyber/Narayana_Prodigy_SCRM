@@ -1460,6 +1460,47 @@ function sanitizeUserForClient(u: any) {
   return rest;
 }
 
+function normMentorName(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .replace(/\b(dr|prof|mr|mrs|ms|miss|shri|smt|sir|madam|maam|ma'am|mam)\.?\b/gi, ' ')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function doesMentorNameMatchUser(rawMentorName: string | undefined, targetUser: any): boolean {
+  const cleaned = String(rawMentorName || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return false;
+  const lowerExact = cleaned.toLowerCase();
+  if (['unassigned', 'unmapped', 'none', 'na', '-', '—'].includes(lowerExact)) return false;
+  const userExact = String(targetUser?.name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!userExact) return false;
+  if (lowerExact === userExact) return true;
+  const strippedMentor = normMentorName(cleaned);
+  const strippedUser = normMentorName(userExact);
+  return Boolean(strippedMentor && strippedUser && strippedMentor === strippedUser);
+}
+
+function autoLinkUnmappedStudentsForUser(targetUser: any): number {
+  if (!targetUser || (targetUser.status || 'ACTIVE') === 'INACTIVE') return 0;
+  let linkedCount = 0;
+  serverState.students.forEach((s: any) => {
+    if (s.deleted_at || s.mentor_id) return;
+    const candidateName = String(s.mentor_name || s.raw_mentor_name || '').trim();
+    if (!candidateName) return;
+    if (doesMentorNameMatchUser(candidateName, targetUser)) {
+      s.mentor_id = targetUser.id;
+      if (!s.mentor_name) s.mentor_name = candidateName;
+      linkedCount++;
+    }
+  });
+  if (linkedCount > 0) {
+    serverState.students = processInitialStudents(serverState.students);
+  }
+  return linkedCount;
+}
+
 function parseUserAgent(uaRaw?: string): { device: string; browser: string } {
   const ua = String(uaRaw || '');
   if (!ua) return { device: 'Unknown Device', browser: 'Unknown Browser' };
@@ -2368,8 +2409,9 @@ interface AuthedRequest extends Request {
 const wsClients = new Set<{ ws: WebSocket; userId: string; role: string }>();
 
 const ACTION_DIRTY_SECTIONS: Record<string, StateSection[]> = {
-  USER_ADD: ['meta', 'users', 'auditLogs', 'activityAuditLogs'],
-  USER_UPDATE: ['meta', 'users', 'auditLogs', 'activityAuditLogs'],
+  USER_ADD: ['meta', 'users', 'students', 'auditLogs', 'activityAuditLogs'],
+  USER_UPDATE: ['meta', 'users', 'students', 'auditLogs', 'activityAuditLogs'],
+  USERS_BULK_IMPORT: ['meta', 'users', 'students', 'auditLogs', 'activityAuditLogs'],
   USER_DELETE: ['meta', 'users', 'auditLogs', 'activityAuditLogs'],
   CALL_SUBMIT: ['meta', 'callLogs', 'students', 'campaignAssignments', 'externalLeads', 'auditLogs', 'activityAuditLogs'],
   CALL_INBOUND_OVERRIDE: ['meta', 'callLogs', 'students', 'campaignAssignments', 'externalLeads', 'auditLogs', 'activityAuditLogs'],
@@ -2412,7 +2454,7 @@ const ACTION_DIRTY_SECTIONS: Record<string, StateSection[]> = {
   ATTENDANCE_LOG_VERIFY: ['meta', 'attendanceLogs', 'attendance', 'auditLogs', 'activityAuditLogs'],
   ATTENDANCE_OVERRIDE_APPLY: ['meta', 'attendanceLogs', 'attendanceOverrides', 'attendance', 'auditLogs', 'activityAuditLogs'],
   BATCH_RECORD: ['meta', 'uploadBatches', 'auditLogs', 'activityAuditLogs'],
-  BATCH_ROLLBACK: ['meta', 'uploadBatches', 'students', 'auditLogs', 'activityAuditLogs'],
+  BATCH_ROLLBACK: ['meta', 'uploadBatches', 'students', 'exams', 'attendance', 'externalLeads', 'auditLogs', 'activityAuditLogs'],
   SETTINGS_UPDATE: ['meta', 'auditLogs', 'activityAuditLogs'],
   SESSION_SET: ['meta', 'auditLogs', 'activityAuditLogs'],
   SESSION_ADD: ['meta', 'auditLogs', 'activityAuditLogs'],
@@ -3542,6 +3584,7 @@ async function startServer() {
     const adminOnlyActions = new Set([
       'USER_ADD',
       'USER_UPDATE',
+      'USERS_BULK_IMPORT',
       'USER_DELETE',
       'CAMPAIGN_CREATE',
       'CAMPAIGN_UPDATE',
@@ -4062,7 +4105,7 @@ async function startServer() {
         case 'USER_ADD': {
           const emailLower = String(payload.email || '').trim().toLowerCase();
           const usernameLower = String(payload.username || emailLower).trim().toLowerCase();
-          if (!emailLower || !String(payload.name || '').trim()) {
+          if (!emailLower || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLower) || !String(payload.name || '').trim()) {
             res.status(400).json({ error: 'Name and valid institutional email are required.' });
             return;
           }
@@ -4074,16 +4117,22 @@ async function startServer() {
             res.status(409).json({ error: `A staff account with username "${usernameLower}" already exists.` });
             return;
           }
+          const validRole = ['MENTOR', 'SUPER_ADMIN', 'FACULTY'].includes(payload.role)
+            ? payload.role
+            : 'MENTOR';
           const newUser = {
             id: payload.id || `user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             ...payload,
+            role: validRole,
             email: emailLower,
             username: usernameLower,
             status: payload.status || 'ACTIVE',
             failed_logins: 0,
             created_at: payload.created_at || nowIso,
           };
+          delete (newUser as any).password;
           serverState.users.push(newUser);
+          const linkedStudentsCount = autoLinkUnmappedStudentsForUser(newUser);
           const codeSynced = syncStateUsersToDefaultUsersFile(serverState);
           void syncDefaultUsersToGitHubIfConfigured(serverState);
           appendAudit({
@@ -4092,7 +4141,7 @@ async function startServer() {
             action: 'ASSIGNMENT',
             entity: 'User',
             entity_id: newUser.id,
-            meta: { name: newUser.name, role: newUser.role, username: newUser.username },
+            meta: { name: newUser.name, role: newUser.role, username: newUser.username, linkedStudentsCount },
           });
           recordActivityAudit(
             {
@@ -4101,7 +4150,7 @@ async function startServer() {
               userRole: user.role,
               activityType: 'Add',
               module: 'Users & Settings',
-              description: `Created staff account "${newUser.name}" (${newUser.role})`,
+              description: `Created staff account "${newUser.name}" (${newUser.role})${linkedStudentsCount > 0 ? ` · Auto-linked ${linkedStudentsCount} existing student(s)` : ''}`,
               status: 'Success',
               recordId: newUser.id,
               fieldName: 'Staff Account',
@@ -4118,7 +4167,14 @@ async function startServer() {
           );
           broadcastStateChanged(action, user.id);
           await flushPostgresPersistence();
-          res.json({ ok: true, version: serverState.version, user: sanitizeUserForClient(newUser), persistedToCloud: Boolean(pgPool), syncedToCode: codeSynced });
+          res.json({
+            ok: true,
+            version: serverState.version,
+            user: sanitizeUserForClient(newUser),
+            linkedStudentsCount,
+            persistedToCloud: Boolean(pgPool),
+            syncedToCode: codeSynced,
+          });
           return;
         }
 
@@ -4154,6 +4210,7 @@ async function startServer() {
           partial.locked_until = undefined;
           serverState.users[idx] = { ...serverState.users[idx], ...partial };
           const nextUser = serverState.users[idx];
+          const linkedStudentsCount = autoLinkUnmappedStudentsForUser(nextUser);
           const codeSynced = syncStateUsersToDefaultUsersFile(serverState);
           void syncDefaultUsersToGitHubIfConfigured(serverState);
           wsClients.forEach((client) => {
@@ -4277,7 +4334,133 @@ async function startServer() {
           }
           broadcastStateChanged(action, user.id, [payload.id]);
           await flushPostgresPersistence();
-          res.json({ ok: true, version: serverState.version, user: sanitizeUserForClient(nextUser), persistedToCloud: Boolean(pgPool), syncedToCode: codeSynced });
+          res.json({
+            ok: true,
+            version: serverState.version,
+            user: sanitizeUserForClient(nextUser),
+            linkedStudentsCount,
+            persistedToCloud: Boolean(pgPool),
+            syncedToCode: codeSynced,
+          });
+          return;
+        }
+
+        case 'USERS_BULK_IMPORT': {
+          const incoming: any[] = Array.isArray(payload.users) ? payload.users : [];
+          if (incoming.length === 0) {
+            res.status(400).json({ error: 'No staff records provided for bulk import.' });
+            return;
+          }
+          const existingEmails = new Set(
+            serverState.users.map((u) => String(u.email || '').trim().toLowerCase()).filter(Boolean)
+          );
+          const existingUsernames = new Set(
+            serverState.users.map((u) => String(u.username || u.email || '').trim().toLowerCase()).filter(Boolean)
+          );
+
+          const addedUsers: any[] = [];
+          let skippedDuplicates = 0;
+          let totalLinkedStudents = 0;
+
+          incoming.forEach((raw) => {
+            const nameClean = String(raw?.name || '').replace(/\s+/g, ' ').trim();
+            const emailLower = String(raw?.email || '').trim().toLowerCase();
+            const usernameLower = String(raw?.username || emailLower).trim().toLowerCase();
+            const passwordHash = String(raw?.password_hash || '').trim();
+            if (!nameClean || !emailLower || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLower) || !passwordHash) {
+              skippedDuplicates++;
+              return;
+            }
+            if (existingEmails.has(emailLower) || (usernameLower && existingUsernames.has(usernameLower))) {
+              skippedDuplicates++;
+              return;
+            }
+            const validRole = ['MENTOR', 'SUPER_ADMIN', 'FACULTY'].includes(raw.role) ? raw.role : 'MENTOR';
+            const createdUser = {
+              id: raw.id || `user-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              name: nameClean,
+              email: emailLower,
+              username: usernameLower,
+              role: validRole,
+              department:
+                String(raw.department || '').trim() ||
+                (validRole === 'SUPER_ADMIN'
+                  ? 'Administrator'
+                  : validRole === 'FACULTY'
+                  ? 'Faculty Member'
+                  : 'Senior Academic Mentor'),
+              mobile_number: String(raw.mobile_number || '').trim(),
+              daily_call_goal:
+                typeof raw.daily_call_goal === 'number' && raw.daily_call_goal >= 0
+                  ? Math.floor(raw.daily_call_goal)
+                  : validRole === 'MENTOR'
+                  ? 60
+                  : 0,
+              status: 'ACTIVE',
+              must_change_password: raw.must_change_password !== false,
+              password_hash: passwordHash,
+              failed_logins: 0,
+              created_at: raw.created_at || nowIso,
+            };
+            existingEmails.add(emailLower);
+            if (usernameLower) existingUsernames.add(usernameLower);
+            serverState.users.push(createdUser);
+            totalLinkedStudents += autoLinkUnmappedStudentsForUser(createdUser);
+            addedUsers.push(createdUser);
+          });
+
+          if (addedUsers.length === 0) {
+            res.status(409).json({
+              error: 'All uploaded staff accounts already exist or failed server validation.',
+            });
+            return;
+          }
+
+          const codeSynced = syncStateUsersToDefaultUsersFile(serverState);
+          void syncDefaultUsersToGitHubIfConfigured(serverState);
+          appendAudit({
+            user_name: user.name,
+            user_role: user.role,
+            action: 'ASSIGNMENT',
+            entity: 'User',
+            entity_id: `bulk-${addedUsers.length}`,
+            meta: {
+              addedCount: addedUsers.length,
+              skippedDuplicates,
+              totalLinkedStudents,
+              fileName: payload.fileName || 'Staff_Import.xlsx',
+            },
+          });
+          recordActivityAudit(
+            {
+              userId: user.id,
+              userName: user.name,
+              userRole: user.role,
+              activityType: 'Import',
+              module: 'Users & Settings',
+              description: `Bulk imported ${addedUsers.length} staff accounts (${skippedDuplicates} skipped, ${totalLinkedStudents} existing students auto-linked)`,
+              status: 'Success',
+              totalRecords: incoming.length,
+              successfulRecords: addedUsers.length,
+              failedRecords: 0,
+              duplicateRecords: skippedDuplicates,
+              fileName: payload.fileName || 'Staff_Import.xlsx',
+              fileType: 'XLSX/CSV',
+            },
+            req
+          );
+          broadcastStateChanged(action, user.id);
+          await flushPostgresPersistence();
+          res.json({
+            ok: true,
+            version: serverState.version,
+            addedUsers: addedUsers.map(sanitizeUserForClient),
+            addedCount: addedUsers.length,
+            skippedDuplicates,
+            linkedStudentsCount: totalLinkedStudents,
+            persistedToCloud: Boolean(pgPool),
+            syncedToCode: codeSynced,
+          });
           return;
         }
 
@@ -4591,7 +4774,11 @@ async function startServer() {
         }
 
         case 'LEADS_ADD_BATCH': {
-          const incoming: any[] = Array.isArray(payload.leads) ? payload.leads : [];
+          const uploadBatchId = payload.uploadBatchId ? String(payload.uploadBatchId) : undefined;
+          const incoming: any[] = (Array.isArray(payload.leads) ? payload.leads : []).map((l: any) => ({
+            ...l,
+            upload_batch_id: l.upload_batch_id || uploadBatchId,
+          }));
           serverState.externalLeads = [...incoming, ...serverState.externalLeads];
           recordActivityAudit(
             {
@@ -4636,13 +4823,7 @@ async function startServer() {
             }
           }
 
-          const normMentorName = (raw: string) =>
-            String(raw || '')
-              .toLowerCase()
-              .replace(/\b(dr|prof|mr|mrs|ms|miss|shri|smt|sir|madam|maam|ma'am|mam)\.?\b/gi, ' ')
-              .replace(/[^a-z0-9\s]/g, ' ')
-              .replace(/\s+/g, ' ')
-              .trim();
+          const uploadBatchId = payload.uploadBatchId ? String(payload.uploadBatchId) : undefined;
           const activeStaff = [...serverState.users]
             .filter((u) => (u.status || 'ACTIVE') !== 'INACTIVE')
             .sort((a, b) => (a.role === 'MENTOR' ? 0 : 1) - (b.role === 'MENTOR' ? 0 : 1));
@@ -4669,9 +4850,34 @@ async function startServer() {
             const adm = String(st?.admission_no || '').trim();
             const idx = serverState.students.findIndex((s) => s.admission_no === adm);
             if (idx >= 0) {
-              serverState.students[idx] = { ...serverState.students[idx], ...st, deleted_at: undefined };
+              const existing = serverState.students[idx];
+              const hasManualTransfer = Array.isArray(existing.batch_history) && existing.batch_history.length > 0;
+              const revertedFromManualBatch =
+                hasManualTransfer &&
+                Boolean(st.batch_name) &&
+                existing.batch_history.some((bh: any) => bh.fromBatch === st.batch_name) &&
+                st.batch_name !== existing.batch_name;
+              const latestTransfer = hasManualTransfer
+                ? existing.batch_history[existing.batch_history.length - 1]
+                : undefined;
+              const revertedFromManualCourse =
+                revertedFromManualBatch &&
+                Boolean(latestTransfer?.toCourse) &&
+                Boolean(existing.course_name) &&
+                (!st.course_name || existing.batch_history.some((bh: any) => bh.fromCourse === st.course_name));
+
+              serverState.students[idx] = {
+                ...existing,
+                ...st,
+                batch_name: revertedFromManualBatch ? existing.batch_name : (st.batch_name || existing.batch_name),
+                course_name: revertedFromManualCourse ? existing.course_name : (st.course_name || existing.course_name),
+                deleted_at: undefined,
+              };
               updatedCount++;
             } else {
+              if (uploadBatchId && !st.upload_batch_id) {
+                st.upload_batch_id = uploadBatchId;
+              }
               serverState.students.push(st);
               insertedRecords.push(st);
               addedCount++;
@@ -4931,7 +5137,11 @@ async function startServer() {
         }
 
         case 'EXAMS_ADD': {
-          const results: any[] = Array.isArray(payload.results) ? payload.results : [];
+          const uploadBatchId = payload.uploadBatchId ? String(payload.uploadBatchId) : undefined;
+          const results: any[] = (Array.isArray(payload.results) ? payload.results : []).map((r: any) => ({
+            ...r,
+            upload_batch_id: r.upload_batch_id || uploadBatchId,
+          }));
           serverState.exams = [...results, ...serverState.exams];
           recordActivityAudit(
             {
@@ -5237,7 +5447,11 @@ async function startServer() {
         }
 
         case 'ATTENDANCE_ADD': {
-          const records: any[] = Array.isArray(payload.records) ? payload.records : [];
+          const uploadBatchId = payload.uploadBatchId ? String(payload.uploadBatchId) : undefined;
+          const records: any[] = (Array.isArray(payload.records) ? payload.records : []).map((r: any) => ({
+            ...r,
+            upload_batch_id: r.upload_batch_id || uploadBatchId,
+          }));
           serverState.attendance = [...records, ...serverState.attendance];
           recordActivityAudit(
             {
@@ -5475,27 +5689,64 @@ async function startServer() {
         }
 
         case 'BATCH_ROLLBACK': {
-          const batch = serverState.uploadBatches.find((b) => b.id === payload.batchId);
+          const batchId = String(payload.batchId || '');
+          const batch = serverState.uploadBatches.find((b) => b.id === batchId);
           if (!batch) {
             res.status(404).json({ error: 'Upload batch not found' });
             return;
           }
           const prevStatus = batch.status || 'SUCCESS';
-          serverState.students.forEach((s) => {
-            if (s.upload_batch_id === payload.batchId) {
+          let rolledBackCount = 0;
+          let retainedCount = 0;
+
+          if (batch.type === 'EXAM') {
+            const before = serverState.exams.length;
+            serverState.exams = serverState.exams.filter((e: any) => e.upload_batch_id !== batchId);
+            rolledBackCount = before - serverState.exams.length;
+          } else if (batch.type === 'ATTENDANCE') {
+            const before = serverState.attendance.length;
+            serverState.attendance = serverState.attendance.filter((a: any) => a.upload_batch_id !== batchId);
+            rolledBackCount = before - serverState.attendance.length;
+          } else if (batch.type === 'LEADS' || batch.type === 'INTERNAL_DATA') {
+            serverState.externalLeads = serverState.externalLeads.filter((l: any) => {
+              if (l.upload_batch_id !== batchId) return true;
               const hasHistory =
-                serverState.callLogs.some((c) => c.student_id === s.admission_no) ||
-                serverState.campaignAssignments.some((a) => a.student_id === s.admission_no);
-              if (!hasHistory) s.deleted_at = nowIso;
-            }
-          });
+                serverState.callLogs.some((c: any) => c.lead_id === l.id || c.student_id === l.id) ||
+                serverState.campaignAssignments.some((a: any) => a.student_id === l.id) ||
+                Boolean(l.last_call_date) ||
+                Boolean(l.last_remark && String(l.last_remark).trim()) ||
+                (Boolean(l.status) && l.status !== 'NEW');
+              if (hasHistory) {
+                retainedCount++;
+                return true;
+              }
+              rolledBackCount++;
+              return false;
+            });
+          } else {
+            serverState.students.forEach((s: any) => {
+              if (s.upload_batch_id === batchId && !s.deleted_at) {
+                const hasHistory =
+                  serverState.callLogs.some((c: any) => c.student_id === s.admission_no) ||
+                  serverState.campaignAssignments.some((a: any) => a.student_id === s.admission_no);
+                if (hasHistory) {
+                  retainedCount++;
+                } else {
+                  s.deleted_at = nowIso;
+                  rolledBackCount++;
+                }
+              }
+            });
+          }
+
           batch.status = 'ROLLED_BACK';
           appendAudit({
             user_name: user.name,
             user_role: user.role,
             action: 'ROLLBACK',
             entity: 'UploadBatch',
-            entity_id: payload.batchId,
+            entity_id: batchId,
+            meta: { type: batch.type, rolledBackCount, retainedCount },
           });
           recordActivityAudit(
             {
@@ -5504,9 +5755,9 @@ async function startServer() {
               userRole: user.role,
               activityType: 'Restore',
               module: 'Upload Center',
-              description: `Rolled back upload batch "${batch.file_name || payload.batchId}"`,
+              description: `Rolled back ${batch.type} batch "${batch.file_name || batchId}" (${rolledBackCount} removed, ${retainedCount} retained)`,
               status: 'Success',
-              recordId: payload.batchId,
+              recordId: batchId,
               fieldName: 'Batch Status',
               previousValue: String(prevStatus),
               newValue: 'ROLLED_BACK',
@@ -5516,7 +5767,7 @@ async function startServer() {
           );
           broadcastStateChanged(action, user.id);
           await flushPostgresPersistence();
-          res.json({ ok: true, version: serverState.version });
+          res.json({ ok: true, version: serverState.version, rolledBackCount, retainedCount });
           return;
         }
 
