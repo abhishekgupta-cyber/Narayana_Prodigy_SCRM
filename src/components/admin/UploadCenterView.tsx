@@ -25,6 +25,7 @@ import { crmDb } from '../../services/db';
 import { formatISTDateTime, getTodayCalendarDate } from '../../services/antiCheat';
 import { generateSampleTemplate } from '../../services/excelIngestion';
 import { SpatialModal } from '../common/SpatialModal';
+import { FacultyAllotmentPanel } from './FacultyAllotmentPanel';
 
 interface UploadPreviewModalState {
   title: string;
@@ -48,11 +49,13 @@ interface UploadCenterViewProps {
     type: 'ADMISSIONS' | 'EXAMS' | 'ATTENDANCE' | 'EXTERNAL_LEADS' | 'INTERNAL_DATA',
     e: React.ChangeEvent<HTMLInputElement>
   ) => void | Promise<void>;
-  onRollbackBatch: (batchId: string) => void;
+  onRollbackBatch: (batchId: string) => void | Promise<void>;
   onDataMutated?: () => void;
+  initialSubTab?: UploadCenterTab;
+  onNotice?: (text: string, type?: 'success' | 'error') => void;
 }
 
-type UploadCenterTab = 'allocation' | 'uploads' | 'history';
+export type UploadCenterTab = 'allocation' | 'faculty-allotment' | 'uploads' | 'history';
 
 interface PickerRecord {
   id: string;
@@ -87,8 +90,15 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
   onExcelUpload,
   onRollbackBatch,
   onDataMutated,
+  initialSubTab,
+  onNotice,
 }) => {
-  const [subTab, setSubTab] = useState<UploadCenterTab>('allocation');
+  const [subTab, setSubTab] = useState<UploadCenterTab>(initialSubTab || 'allocation');
+  useEffect(() => {
+    if (initialSubTab) {
+      setSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
 
   // Step 1: Data Selection (Current Mentor Filter removed from Step 1 per specification)
   const sessions = crmDb.getSessions();
@@ -142,6 +152,8 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
   // Step 4: Preview & Confirm Modal
   const [previewPlan, setPreviewPlan] = useState<AllocationPlanItem[] | null>(null);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
+  const [isConfirmingUpload, setIsConfirmingUpload] = useState(false);
+  const [isRollingBackBatchId, setIsRollingBackBatchId] = useState<string | null>(null);
 
   // Inline Toast / Banner
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -733,7 +745,7 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
         </span>
       </div>
 
-      {/* 3 Sub-Tabs */}
+      {/* 4 Sub-Tabs */}
       <div className="np-liquid-tab-bar flex items-center gap-1 overflow-x-auto">
         <button
           type="button"
@@ -745,6 +757,17 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
           }`}
         >
           Smart Calling Allocation
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('faculty-allotment')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+            subTab === 'faculty-allotment'
+              ? 'np-liquid-tab-on'
+              : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          Faculty Allotment
         </button>
         <button
           type="button"
@@ -769,6 +792,17 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
           Allocation History ({allocationHistoryRows.length})
         </button>
       </div>
+
+      {subTab === 'faculty-allotment' && (
+        <FacultyAllotmentPanel
+          currentUser={currentUser}
+          onNotice={(text, type) => {
+            showBanner(type === 'error' ? 'error' : 'success', text);
+            onNotice?.(text, type);
+          }}
+          onRefreshAll={() => onDataMutated?.()}
+        />
+      )}
 
       {/* ===================================================================== */}
       {/* SUB-TAB 1: SMART CALLING ALLOCATION                                   */}
@@ -1743,15 +1777,25 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
                             <div className="inline-flex items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => onRollbackBatch(b.id)}
-                                className="px-2 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded font-bold text-[11px] cursor-pointer"
+                                disabled={isRollingBackBatchId === b.id}
+                                onClick={async () => {
+                                  if (isRollingBackBatchId) return;
+                                  setIsRollingBackBatchId(b.id);
+                                  try {
+                                    await onRollbackBatch(b.id);
+                                  } finally {
+                                    setIsRollingBackBatchId(null);
+                                  }
+                                }}
+                                className="px-2 py-1 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded font-bold text-[11px] cursor-pointer"
                               >
-                                Confirm
+                                {isRollingBackBatchId === b.id ? 'Rolling back...' : 'Confirm'}
                               </button>
                               <button
                                 type="button"
+                                disabled={isRollingBackBatchId === b.id}
                                 onClick={() => setConfirmRollbackBatchId(null)}
-                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded font-bold text-[11px] cursor-pointer"
+                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 rounded font-bold text-[11px] cursor-pointer"
                               >
                                 Cancel
                               </button>
@@ -1978,18 +2022,27 @@ export const UploadCenterView: React.FC<UploadCenterViewProps> = ({
             <div className="flex justify-end gap-2 pt-3 border-t border-white/15">
               <button
                 type="button"
+                disabled={isConfirmingUpload}
                 onClick={() => setUploadPreviewModal(null)}
-                className="px-4 py-2 rounded-xl border border-white/25 bg-white/10 hover:bg-white/20 text-white font-bold cursor-pointer"
+                className="px-4 py-2 rounded-xl border border-white/25 bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white font-bold cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                disabled={uploadPreviewModal.totalRows === 0}
-                onClick={() => void uploadPreviewModal.onConfirm()}
+                disabled={uploadPreviewModal.totalRows === 0 || isConfirmingUpload}
+                onClick={async () => {
+                  if (isConfirmingUpload) return;
+                  setIsConfirmingUpload(true);
+                  try {
+                    await uploadPreviewModal.onConfirm();
+                  } finally {
+                    setIsConfirmingUpload(false);
+                  }
+                }}
                 className="np-clay px-5 py-2 disabled:opacity-50 font-bold cursor-pointer"
               >
-                Confirm &amp; Save to Server
+                {isConfirmingUpload ? 'Saving to Server...' : 'Confirm & Save to Server'}
               </button>
             </div>
           </div>

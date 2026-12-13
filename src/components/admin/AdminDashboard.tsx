@@ -72,12 +72,11 @@ import { BackupRecoveryCenter } from './BackupRecoveryCenter';
 import { MentorTrackingView } from './MentorTrackingView';
 import { CallingAnalyticsDashboard } from './CallingAnalyticsDashboard';
 import { StudentDirectoryView } from './StudentDirectoryView';
-import { UploadCenterView } from './UploadCenterView';
+import { UploadCenterView, UploadCenterTab } from './UploadCenterView';
 import { AttendanceDashboardView } from './AttendanceDashboardView';
 import { ExamAnalysisView } from './ExamAnalysisView';
 import { AdminActivityAuditCenter } from './AdminActivityAuditCenter';
 import { CallQualityReviewView } from './CallQualityReviewView';
-import { FacultyAllotmentPanel } from './FacultyAllotmentPanel';
 import { ManualReminderRequest } from '../common/NotificationCenter';
 import { formatISTDateTime, getTodayCalendarDate, istDay } from '../../services/antiCheat';
 import { SpatialModal } from '../common/SpatialModal';
@@ -176,6 +175,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [leadTargetMentor, setLeadTargetMentor] = useState('');
 
   // 5. Upload Center State (Section 7.1 - 7.6)
+  const [uploadCenterSubTab, setUploadCenterSubTab] = useState<UploadCenterTab>('allocation');
   const [uploadBatches, setUploadBatches] = useState<UploadBatch[]>([]);
   const [uploadPreviewModal, setUploadPreviewModal] = useState<{
     title: string;
@@ -371,13 +371,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   // Rollback Upload Batch (Section 7.6 — supports all 5 upload types)
-  const handleRollbackBatch = (batchId: string) => {
+  const handleRollbackBatch = async (batchId: string) => {
     try {
-      const res = crmDb.rollbackUploadBatch(batchId, currentUser);
+      const res = await crmDb.rollbackUploadBatchAsync(batchId, currentUser);
       setConfirmRollbackBatchId(null);
-      showAdminNotice(
-        `Rollback complete. Removed ${res.rolledBackCount} record(s). Retained ${res.retainedCount} record(s) with call history.`
-      );
+      if (res.rolledBackCount === 0 && res.retainedCount === 0 && res.totalRows > 0) {
+        showAdminNotice(
+          'No records linked to this batch were found to remove (0 removed, 0 retained). Older uploads prior to Batch ID tracking or re-uploads that only updated existing students cannot be auto-deleted by batch.',
+          'error'
+        );
+      } else {
+        showAdminNotice(
+          `Rollback complete. Removed ${res.rolledBackCount} record(s). Retained ${res.retainedCount} record(s) with call history.`
+        );
+      }
       refreshAll();
     } catch (err: any) {
       setConfirmRollbackBatchId(null);
@@ -669,6 +676,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           onExcelUpload={handleExcelUpload}
           onRollbackBatch={handleRollbackBatch}
           onDataMutated={refreshAll}
+          initialSubTab={uploadCenterSubTab}
+          onNotice={showAdminNotice}
         />
       )}
 
@@ -1834,11 +1843,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             onRefreshAll={refreshAll}
           />
 
-          <FacultyAllotmentPanel
-            currentUser={currentUser}
-            onNotice={showAdminNotice}
-            onRefreshAll={refreshAll}
-          />
+          <div className="np-glass-card rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                Faculty Batch &amp; Student Allotment + Auto-Rotation
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                Faculty allotment with Range selection (#From–#To), Quick Count, Equal Split, and Rotation settings now lives inside Upload Center.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setUploadCenterSubTab('faculty-allotment');
+                setActiveTab('upload-center');
+              }}
+              className="np-clay-v inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold cursor-pointer self-start sm:self-auto"
+            >
+              <span>Open Faculty Allotment in Upload Center</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
 
           {(onOpenTestRunner || onOpenPrismaSchema) && (
             <div className="np-glass-card rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

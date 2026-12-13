@@ -304,6 +304,14 @@ export const StudentDirectoryView: React.FC<StudentDirectoryViewProps> = ({
     setPreviewReports(reports);
   };
 
+  const buildDirectoryExportOptions = (profilesToExport: ConsolidatedStudentProfile[]) => {
+    const callEvents = profilesToExport.flatMap((p) =>
+      crmDb.getConsolidatedProfileCallingEvents(p.profileKey)
+    );
+    const facultyNotes = isAdmin ? crmDb.getFacultyNotes() : undefined;
+    return { callEvents, facultyNotes };
+  };
+
   const handleExportFilteredExcel = () => {
     if (filteredProfiles.length === 0) {
       showToast('error', 'No matching students to export.');
@@ -312,9 +320,10 @@ export const StudentDirectoryView: React.FC<StudentDirectoryViewProps> = ({
     exportConsolidatedDirectoryXLSX(
       filteredProfiles,
       batchFilter !== 'ALL' ? batchFilter : 'Filtered',
-      activeSessionName
+      activeSessionName,
+      buildDirectoryExportOptions(filteredProfiles)
     );
-    showToast('success', `Exported ${filteredProfiles.length} consolidated profile(s) to Excel.`);
+    showToast('success', `Exported ${filteredProfiles.length} consolidated profile(s) with date-wise remarks & notes to Excel.`);
   };
 
   const handleExportSelectedExcel = () => {
@@ -325,8 +334,13 @@ export const StudentDirectoryView: React.FC<StudentDirectoryViewProps> = ({
     const chosen = selectedKeys
       .map((k) => profileByKey.get(k))
       .filter((p): p is ConsolidatedStudentProfile => Boolean(p));
-    exportConsolidatedDirectoryXLSX(chosen, `Selected_${chosen.length}`, activeSessionName);
-    showToast('success', `Exported ${chosen.length} selected profile(s) to Excel.`);
+    exportConsolidatedDirectoryXLSX(
+      chosen,
+      `Selected_${chosen.length}`,
+      activeSessionName,
+      buildDirectoryExportOptions(chosen)
+    );
+    showToast('success', `Exported ${chosen.length} selected profile(s) with date-wise remarks & notes to Excel.`);
   };
 
   const formatRecoverySummary = (recovery?: AutoRecoveryReport): string => {
@@ -602,9 +616,10 @@ export const StudentDirectoryView: React.FC<StudentDirectoryViewProps> = ({
     exportConsolidatedDirectoryXLSX(
       [drawerProfile],
       drawerProfile.studentName.replace(/\s+/g, '_'),
-      activeSessionName
+      activeSessionName,
+      buildDirectoryExportOptions([drawerProfile])
     );
-    showToast('success', `Exported Excel workbook for ${drawerProfile.studentName}.`);
+    showToast('success', `Exported Excel workbook with date-wise remarks & faculty notes for ${drawerProfile.studentName}.`);
   };
 
   const drawerSpatial = useSpatialTilt();

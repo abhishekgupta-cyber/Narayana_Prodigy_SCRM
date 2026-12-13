@@ -4721,6 +4721,35 @@ class CRMDatabase {
     return { rolledBackCount: rolledBack, retainedCount: retained };
   }
 
+  public async rollbackUploadBatchAsync(batchId: string, adminUser?: User): Promise<{
+    rolledBackCount: number;
+    retainedCount: number;
+    totalRows: number;
+  }> {
+    const batch = this.uploadBatches.find((b) => b.id === batchId);
+    if (!batch) throw new Error('Upload batch not found');
+    const totalRows = Number(batch.total_rows || 0);
+
+    if (this.hasServerSession()) {
+      const serverRes = await this.pushActionToServer('BATCH_ROLLBACK', { batchId });
+      if (!serverRes.ok) {
+        throw new Error(serverRes.error || 'Failed to roll back upload batch on server.');
+      }
+      await this.syncFromServer(true);
+      return {
+        rolledBackCount: Number(serverRes.data?.rolledBackCount ?? 0),
+        retainedCount: Number(serverRes.data?.retainedCount ?? 0),
+        totalRows,
+      };
+    }
+
+    const localRes = this.rollbackUploadBatch(batchId, adminUser);
+    return {
+      ...localRes,
+      totalRows,
+    };
+  }
+
   // --------------------------------------------------------------------------
   // 5 DEDICATED ADMIN REPORTS (Section 11)
   // --------------------------------------------------------------------------

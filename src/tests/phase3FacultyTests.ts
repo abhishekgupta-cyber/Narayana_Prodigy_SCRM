@@ -409,7 +409,7 @@ async function runLiveServerHttpTests(baseUrl: string) {
     'Server must not set SAVED_TOO_FAST for FACULTY'
   );
 
-  // Verify Faculty Notes: A adds on s1 (200), A fails adding on unallotted s2 (403)
+  // Verify Faculty Notes: A adds on s1 (200) AND on batch peer s2 (200), B also adds on s2 (stacking), unassigned s4Other fails (403)
   const addNoteOk = await jsonReq('/api/actions', {
     token: tokA,
     body: { action: 'FACULTY_NOTE_ADD', payload: { studentId: s1, noteText: 'Needs extra mock tests' } },
@@ -417,15 +417,34 @@ async function runLiveServerHttpTests(baseUrl: string) {
   assert.equal(addNoteOk.status, 200);
   const createdNoteId = addNoteOk.data.note.id;
 
-  const addNoteUnallotted = await jsonReq('/api/actions', {
+  const addNotePeerS2 = await jsonReq('/api/actions', {
     token: tokA,
-    body: { action: 'FACULTY_NOTE_ADD', payload: { studentId: s2, noteText: 'Not my allotted student' } },
+    body: { action: 'FACULTY_NOTE_ADD', payload: { studentId: s2, noteText: 'Batch peer observation from Faculty A' } },
   });
-  assert.equal(addNoteUnallotted.status, 403);
+  assert.equal(addNotePeerS2.status, 200, 'Faculty A must be able to add own note on batch peer s2');
+  const peerNoteAId = addNotePeerS2.data.note.id;
 
-  // Faculty B sees note in sync state, cannot edit Faculty A's note (403), cannot delete (403)
+  const addNotePeerS2ByB = await jsonReq('/api/actions', {
+    token: tokB,
+    body: { action: 'FACULTY_NOTE_ADD', payload: { studentId: s2, noteText: 'Separate follow-up from Faculty B' } },
+  });
+  assert.equal(addNotePeerS2ByB.status, 200);
+  const peerNoteBId = addNotePeerS2ByB.data.note.id;
+
+  const addNoteOtherBatch = await jsonReq('/api/actions', {
+    token: tokA,
+    body: { action: 'FACULTY_NOTE_ADD', payload: { studentId: s4Other, noteText: 'Unassigned batch student' } },
+  });
+  assert.equal(addNoteOtherBatch.status, 403, 'Faculty A must get 403 adding note on unassigned batch student');
+
+  // Faculty A and B both see stacked peer notes without overwriting, B cannot edit A's note (403), A cannot delete (403)
   const stateB = await jsonReq('/api/sync/state', { token: tokB });
   assert(stateB.data.facultyNotes.some((n: any) => n.id === createdNoteId), 'Faculty B sees connected batch student note');
+  assert(
+    stateB.data.facultyNotes.some((n: any) => n.id === peerNoteAId) &&
+      stateB.data.facultyNotes.some((n: any) => n.id === peerNoteBId),
+    'Both Faculty A and Faculty B notes stack on s2 without overwriting'
+  );
   const editByB = await jsonReq('/api/actions', {
     token: tokB,
     body: { action: 'FACULTY_NOTE_EDIT', payload: { noteId: createdNoteId, noteText: 'Illegal edit' } },

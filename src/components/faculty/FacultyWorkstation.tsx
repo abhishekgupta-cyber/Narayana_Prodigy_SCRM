@@ -157,12 +157,12 @@ export const FacultyWorkstation: React.FC<FacultyWorkstationProps> = ({
   }, [allStudents, currentUser.id, tick]);
 
   useEffect(() => {
-    if (allottedStudents.length > 0 && !allottedStudents.some((s) => s.admission_no === newNoteStudentAdm)) {
-      setNewNoteStudentAdm(allottedStudents[0].admission_no);
-    } else if (allottedStudents.length === 0) {
+    if (allStudents.length > 0 && !allStudents.some((s) => s.admission_no === newNoteStudentAdm)) {
+      setNewNoteStudentAdm((allottedStudents[0] || allStudents[0]).admission_no);
+    } else if (allStudents.length === 0) {
       setNewNoteStudentAdm('');
     }
-  }, [allottedStudents, newNoteStudentAdm]);
+  }, [allStudents, allottedStudents, newNoteStudentAdm]);
 
   // Real Attendance & Exam Summary per student in assigned batches
   const studentSummaryMap = useMemo(() => {
@@ -341,8 +341,8 @@ export const FacultyWorkstation: React.FC<FacultyWorkstationProps> = ({
 
   const handleAddNote = async (studentId: string) => {
     const st = studentByAdm.get(studentId);
-    if (!st || !isStudentAllotted(studentId, st.batch_name)) {
-      showNotice('You can only add notes for students allotted to you.', 'error');
+    if (!st) {
+      showNotice('You can only add notes for active students in batches assigned to you.', 'error');
       return;
     }
     if (!newNoteText.trim()) {
@@ -575,7 +575,7 @@ export const FacultyWorkstation: React.FC<FacultyWorkstationProps> = ({
               <div className="text-2xl sm:text-3xl font-extrabold text-indigo-700 mt-1.5 tabular-nums">
                 {allottedStudents.length}
               </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">Calling &amp; note creation</div>
+              <div className="text-[11px] text-slate-500 mt-0.5">Calling permitted scope</div>
             </div>
             <div className="np-tile p-4 sm:p-5">
               <div className="text-[11px] font-bold text-slate-500 uppercase">Your Logged Notes</div>
@@ -1040,20 +1040,20 @@ export const FacultyWorkstation: React.FC<FacultyWorkstationProps> = ({
             <p className="text-xs text-slate-500">
               Notes are visible only to Admins and Faculty members. Calling Mentors cannot see Faculty Notes. You can edit only your own notes; only Admins can delete notes.
             </p>
-            {allottedStudents.length === 0 ? (
+            {allStudents.length === 0 ? (
               <div className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-3">
-                No students allotted to you yet. Once Super Admin allots students to you, you can write notes here.
+                No active students found in your assigned batches yet. Once Super Admin assigns a batch to you, you can view student reports and write notes here.
               </div>
             ) : (
               <div className="flex flex-col sm:flex-row gap-2.5 text-xs">
                 <select
                   value={newNoteStudentAdm}
                   onChange={(e) => setNewNoteStudentAdm(e.target.value)}
-                  className="px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold sm:w-64 cursor-pointer"
+                  className="px-3 py-2 border border-slate-300 rounded-xl bg-white font-semibold sm:w-72 cursor-pointer"
                 >
-                  {allottedStudents.map((st) => (
+                  {allStudents.map((st) => (
                     <option key={st.admission_no} value={st.admission_no}>
-                      {st.user_name} (#{st.admission_no})
+                      {st.user_name} (#{st.admission_no}){isStudentAllotted(st.admission_no, st.batch_name) ? ' · Allotted' : ' · Batch Peer'}
                     </option>
                   ))}
                 </select>
@@ -1392,11 +1392,16 @@ export const FacultyWorkstation: React.FC<FacultyWorkstationProps> = ({
                       )}
                     </div>
 
-                    {allotted && (
-                      <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-slate-100">
+                    <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                      {!allotted && (
+                        <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                          Batch View Only for calling — you can read existing notes and add your own separate faculty note below without affecting other faculty notes.
+                        </div>
+                      )}
+                      <div className="flex flex-col sm:flex-row gap-2">
                         <input
                           type="text"
-                          placeholder="Add academic observation or note..."
+                          placeholder="Add your academic observation or note..."
                           value={newNoteText}
                           onChange={(e) => setNewNoteText(e.target.value)}
                           className="px-3 py-2 border border-slate-300 rounded-xl flex-1 text-xs bg-white"
@@ -1410,7 +1415,7 @@ export const FacultyWorkstation: React.FC<FacultyWorkstationProps> = ({
                           {savingNote ? 'Saving...' : 'Add Note'}
                         </button>
                       </div>
-                    )}
+                    </div>
                   </div>
                 </div>
               );

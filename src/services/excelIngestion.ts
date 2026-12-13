@@ -20,6 +20,7 @@ import {
   DashboardDailyCallingReport,
   ExamResult,
   ExternalLead,
+  FacultyNote,
   MentorAdmissionReport,
   MentorCallTrackingResult,
   PendingCallTrendResult,
@@ -2781,14 +2782,71 @@ export function exportDateWiseCallHistoryXLSX(
 // CONSOLIDATED STUDENT DIRECTORY — .XLSX EXPORTS
 // ============================================================================
 
+export interface ConsolidatedDirectoryExportOptions {
+  callEvents?: CallHistoryEventRow[];
+  facultyNotes?: FacultyNote[];
+}
+
 export function buildConsolidatedDirectoryWorkbook(
-  profiles: ConsolidatedStudentProfile[]
+  profiles: ConsolidatedStudentProfile[],
+  options?: ConsolidatedDirectoryExportOptions
 ): XLSX.WorkBook {
   const uniqueMap = new Map<string, ConsolidatedStudentProfile>();
   profiles.forEach((p) => {
     if (!uniqueMap.has(p.profileKey)) uniqueMap.set(p.profileKey, p);
   });
   const uniqueProfiles = Array.from(uniqueMap.values());
+
+  const exportedAdmSet = new Set<string>();
+  const studentInfoByAdm = new Map<string, { studentName: string; batchName: string; profileKey: string }>();
+  uniqueProfiles.forEach((p) => {
+    p.records.forEach((r) => {
+      exportedAdmSet.add(r.admission_no);
+      studentInfoByAdm.set(r.admission_no, {
+        studentName: p.studentName,
+        batchName: r.batch_name || 'General',
+        profileKey: p.profileKey,
+      });
+    });
+    p.admissionNumbers.forEach((adm) => {
+      exportedAdmSet.add(adm);
+      if (!studentInfoByAdm.has(adm)) {
+        studentInfoByAdm.set(adm, {
+          studentName: p.studentName,
+          batchName: p.batches[0] || 'General',
+          profileKey: p.profileKey,
+        });
+      }
+    });
+  });
+
+  const sortedEvents = dedupeCallEvents(options?.callEvents || [])
+    .filter((ev) => exportedAdmSet.has(ev.student_id))
+    .sort((a, b) => String(b.timestamp_iso || '').localeCompare(String(a.timestamp_iso || '')));
+
+  const latestRemarkByProfile = new Map<string, { dateIST: string; remark: string }>();
+  sortedEvents.forEach((ev) => {
+    const info = studentInfoByAdm.get(ev.student_id);
+    if (!info) return;
+    if (!latestRemarkByProfile.has(info.profileKey) && String(ev.remark_text || '').trim()) {
+      latestRemarkByProfile.set(info.profileKey, {
+        dateIST: formatISTDateTime(ev.timestamp_iso),
+        remark: ev.remark_text.trim(),
+      });
+    }
+  });
+
+  const sortedFacultyNotes = [...(options?.facultyNotes || [])]
+    .filter((n) => exportedAdmSet.has(n.student_id))
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+
+  const notesByProfile = new Map<string, FacultyNote[]>();
+  sortedFacultyNotes.forEach((n) => {
+    const info = studentInfoByAdm.get(n.student_id);
+    if (!info) return;
+    if (!notesByProfile.has(info.profileKey)) notesByProfile.set(info.profileKey, []);
+    notesByProfile.get(info.profileKey)!.push(n);
+  });
 
   const summaryRows: (string | number)[][] = [
     [
@@ -2803,20 +2861,33 @@ export function buildConsolidatedDirectoryWorkbook(
       'Calling Status',
       'Last Connected (IST)',
       'Total Calls Logged',
+      'Latest Remark Date (IST)',
+      'Latest Calling Remark',
+      'Faculty Notes Count',
+      'Latest Faculty Note',
     ],
-    ...uniqueProfiles.map((p) => [
-      p.studentName,
-      p.fatherName || '—',
-      p.mobile || '—',
-      p.isMultiBatch ? 'Multi-Batch' : 'Single-Batch',
-      p.admissionNumbers.map((a) => `#${a}`).join(', '),
-      p.batches.join(', '),
-      p.courses.join(', '),
-      p.mentors.length > 0 ? p.mentors.join(', ') : 'Unmapped',
-      p.lastConnectedAt || p.connectedCallsCount > 0 ? 'Connected' : 'Never Connected',
-      p.lastConnectedAt ? formatISTDateTime(p.lastConnectedAt) : 'Never',
-      p.callsCount,
-    ]),
+    ...uniqueProfiles.map((p) => {
+      const latestRem = latestRemarkByProfile.get(p.profileKey);
+      const profNotes = notesByProfile.get(p.profileKey) || [];
+      const latestNote = profNotes[0];
+      return [
+        p.studentName,
+        p.fatherName || '—',
+        p.mobile || '—',
+        p.isMultiBatch ? 'Multi-Batch' : 'Single-Batch',
+        p.admissionNumbers.map((a) => `#${a}`).join(', '),
+        p.batches.join(', '),
+        p.courses.join(', '),
+        p.mentors.length > 0 ? p.mentors.join(', ') : 'Unmapped',
+        p.lastConnectedAt || p.connectedCallsCount > 0 ? 'Connected' : 'Never Connected',
+        p.lastConnectedAt ? formatISTDateTime(p.lastConnectedAt) : 'Never',
+        p.callsCount,
+        latestRem ? latestRem.dateIST : '—',
+        latestRem ? latestRem.remark : '—',
+        profNotes.length,
+        latestNote ? `${latestNote.faculty_name}: ${latestNote.note_text}` : '—',
+      ];
+    }),
   ];
 
   const admissionRows: (string | number)[][] = [
@@ -2848,18 +2919,84 @@ export function buildConsolidatedDirectoryWorkbook(
     ),
   ];
 
-  return createFormattedXLSXWorkbook([
+  const sheets: FormattedSheetSpec[] = [
     { name: 'Consolidated Profiles', rows: summaryRows },
     { name: 'All Admission Seats', rows: admissionRows },
-  ]);
+  ];
+
+  if (options?.callEvents) {
+    const remarkRows: (string | number)[][] = [
+      [
+        'Date (IST)',
+        'Date & Time (IST)',
+        'Student Name',
+        'Admission No',
+        'Batch',
+        'Call Source',
+        'Mentor Name',
+        'Calling Status',
+        'Calling Remark (Date-Wise)',
+        'Duration (sec)',
+        'Follow-up Date',
+      ],
+      ...(sortedEvents.length > 0
+        ? sortedEvents.map((ev) => [
+            ev.date_ist || istDay(ev.timestamp_iso),
+            formatISTDateTime(ev.timestamp_iso),
+            ev.entity_name || studentInfoByAdm.get(ev.student_id)?.studentName || ev.student_id,
+            `#${ev.student_id}`,
+            ev.batch_name || studentInfoByAdm.get(ev.student_id)?.batchName || '—',
+            ev.call_source,
+            ev.mentor_name || 'Unmapped',
+            ev.outcome_label,
+            ev.remark_text || '—',
+            ev.duration_seconds,
+            ev.follow_up_date || '—',
+          ])
+        : [['No calling remarks recorded for the exported students yet.']]),
+    ];
+    sheets.push({ name: 'Date-Wise Calling Remarks', rows: remarkRows });
+  }
+
+  if (options?.facultyNotes) {
+    const noteRows: (string | number)[][] = [
+      [
+        'Date (IST)',
+        'Date & Time (IST)',
+        'Student Name',
+        'Admission No',
+        'Batch',
+        'Faculty Name',
+        'Faculty Academic Note',
+      ],
+      ...(sortedFacultyNotes.length > 0
+        ? sortedFacultyNotes.map((n) => {
+            const info = studentInfoByAdm.get(n.student_id);
+            return [
+              istDay(n.created_at),
+              formatISTDateTime(n.created_at),
+              info?.studentName || n.student_id,
+              `#${n.student_id}`,
+              info?.batchName || '—',
+              n.faculty_name,
+              n.note_text,
+            ];
+          })
+        : [['No faculty notes recorded for the exported students yet.']]),
+    ];
+    sheets.push({ name: 'Faculty Notes (Internal)', rows: noteRows });
+  }
+
+  return createFormattedXLSXWorkbook(sheets);
 }
 
 export function exportConsolidatedDirectoryXLSX(
   profiles: ConsolidatedStudentProfile[],
   scopeLabel: string,
-  sessionName: string
+  sessionName: string,
+  options?: ConsolidatedDirectoryExportOptions
 ): void {
-  const wb = buildConsolidatedDirectoryWorkbook(profiles);
+  const wb = buildConsolidatedDirectoryWorkbook(profiles, options);
   const cleanScope = (scopeLabel || 'Filtered').replace(/[^a-zA-Z0-9_-]+/g, '_');
   const cleanSession = (sessionName || 'Session').replace(/[^a-zA-Z0-9_-]+/g, '_');
   writeAuditedXLSXWorkbook(

@@ -1697,6 +1697,14 @@ function isStudentAllottedToFacultyServer(student: any, facultyId: string): bool
   return Boolean(sa && sa.faculty_id === facultyId);
 }
 
+function isStudentInFacultyBatchServer(student: any, facultyId: string): boolean {
+  if (!student || student.deleted_at || student.status === 'DEACTIVE') return false;
+  ensureFacultyStructures();
+  return serverState.batchAllotments!.some(
+    (b) => b.batch_name === student.batch_name && Array.isArray(b.faculty_ids) && b.faculty_ids.includes(facultyId)
+  );
+}
+
 function executeServerFacultyRotation(
   mode: 'AUTO_ROTATION' | 'MANUAL_ROTATION',
   performedBy: string
@@ -6405,8 +6413,10 @@ async function startServer() {
             res.status(404).json({ error: 'Student not found.' });
             return;
           }
-          if (user.role === 'FACULTY' && !isStudentAllottedToFacultyServer(student, user.id)) {
-            res.status(403).json({ error: 'Access Denied: You can only add notes for students allotted to you.' });
+          if (user.role === 'FACULTY' && !isStudentInFacultyBatchServer(student, user.id)) {
+            res.status(403).json({
+              error: 'Access Denied: You can only add notes for active students in batches assigned to you.',
+            });
             return;
           }
           const note = {
